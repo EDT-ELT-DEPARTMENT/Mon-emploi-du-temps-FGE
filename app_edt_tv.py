@@ -643,7 +643,470 @@ function scrollFrame(ts){{if(!lastFrame)lastFrame=ts;let dt=Math.min(50,ts-lastF
 updateRender();requestAnimationFrame(scrollFrame);
 </script></body></html>"""
 
+
+# =============================================================================
+# 📅 MODE « PLANNING DE SURVEILLANCE » (examens) — grille colorée par promotion
+#    Horaires en vertical, jours en horizontal ; défilement automatique des promotions.
+# =============================================================================
+SV_PALETTE = [
+    ("#DBEAFE", "#1D4ED8"), ("#DCFCE7", "#15803D"), ("#FEF3C7", "#B45309"), ("#FCE7F3", "#BE185D"),
+    ("#EDE9FE", "#6D28D9"), ("#CFFAFE", "#0E7490"), ("#FFEDD5", "#C2410C"), ("#E0E7FF", "#4338CA"),
+    ("#FEE2E2", "#B91C1C"), ("#ECFCCB", "#4D7C0F"), ("#F1F5F9", "#334155"), ("#FAE8FF", "#A21CAF"),
+]
+SV_COULEURS_HORAIRES = [
+    ("#1D4ED8", "#FFFFFF"), ("#15803D", "#FFFFFF"), ("#B45309", "#FFFFFF"),
+    ("#BE185D", "#FFFFFF"), ("#6D28D9", "#FFFFFF"), ("#0E7490", "#FFFFFF"),
+]
+SV_COLS = ["Promotion", "Matière", "Chargé de matière", "Date", "Jour", "Créneau horaire", "Matière commune avec", "Statut"]
+SV_ALIAS = {
+    "promotion": "Promotion",
+    "matiere": "Matière", "enseignements": "Matière", "enseignement": "Matière",
+    "chargedematiere": "Chargé de matière", "charge": "Chargé de matière", "enseignants": "Chargé de matière",
+    "enseignant": "Chargé de matière",
+    "date": "Date",
+    "jour": "Jour", "jours": "Jour",
+    "creneauhoraire": "Créneau horaire", "creneau": "Créneau horaire", "horaire": "Créneau horaire", "heure": "Créneau horaire",
+    "matierecommuneavec": "Matière commune avec", "communeavec": "Matière commune avec", "communes": "Matière commune avec",
+    "statut": "Statut",
+}
+
+
+def _sv_txt(v: Any) -> str:
+    if v is None:
+        return ""
+    try:
+        if pd.isna(v):
+            return ""
+    except Exception:
+        pass
+    return re.sub(r"\s+", " ", str(v)).strip()
+
+
+def _sv_norm(v: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "", _sans_accents(_sv_txt(v)))
+
+
+def _sv_cle_nat(v: Any):
+    return [int(t) if t.isdigit() else t.casefold() for t in re.split(r"(\d+)", _sv_txt(v))]
+
+
+def _sv_info_date(txt: Any):
+    """(clé de tri ISO, nom du jour, date jj/mm/aaaa)."""
+    t = _sv_txt(txt)
+    d = None
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", t)
+    if m:
+        try:
+            d = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            d = None
+    if d is None:
+        m = re.search(r"(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})", t)
+        if m:
+            try:
+                d = datetime(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+            except ValueError:
+                d = None
+    if d is None:
+        return "9999-" + _sv_norm(t), t, ""
+    return d.strftime("%Y-%m-%d"), ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"][d.weekday()], d.strftime("%d/%m/%Y")
+
+
+def _sv_plage(creneau: Any):
+    h = re.findall(r"(\d{1,2})\s*[hH:]\s*(\d{2})?", _sv_txt(creneau))
+    if len(h) >= 2:
+        return (int(h[0][0]) * 60 + int(h[0][1] or 0), int(h[1][0]) * 60 + int(h[1][1] or 0))
+    if len(h) == 1:
+        a = int(h[0][0]) * 60 + int(h[0][1] or 0)
+        return (a, a)
+    return None
+
+
+def _sv_df_depuis_excel(data: bytes) -> pd.DataFrame:
+    """Lit le classeur de programmation des examens (feuille « Planning global » si présente,
+    sinon concaténation des feuilles par promotion)."""
+    xl = pd.ExcelFile(io.BytesIO(data))
+    choix = next((n for n in xl.sheet_names if _sv_norm(n) == "planningglobal"), None)
+    if choix:
+        df = xl.parse(choix, dtype=str)
+    else:
+        parts = []
+        for n in xl.sheet_names:
+            if "commun" in _sv_norm(n):
+                continue
+            d = xl.parse(n, dtype=str)
+            if any(_sv_norm(c) == "promotion" for c in d.columns):
+                parts.append(d)
+        if not parts:
+            raise ValueError("aucune feuille de programmation reconnue (colonnes Promotion, Matière, Date, Créneau horaire).")
+        df = pd.concat(parts, ignore_index=True)
+    renom = {}
+    for c in df.columns:
+        canon = SV_ALIAS.get(_sv_norm(c))
+        if canon and canon not in renom.values():
+            renom[c] = canon
+    df = df.rename(columns=renom)
+    manquantes = [c for c in ("Promotion", "Matière", "Date", "Créneau horaire") if c not in df.columns]
+    if manquantes:
+        raise ValueError("colonnes indispensables introuvables : " + ", ".join(manquantes)
+                         + ". Colonnes reconnues : " + ", ".join(map(str, df.columns)))
+    for c in SV_COLS:
+        if c not in df.columns:
+            df[c] = ""
+    df = df[SV_COLS].copy()
+    for c in SV_COLS:
+        df[c] = df[c].map(_sv_txt)
+    df = df[(df["Promotion"] != "") & (df["Matière"] != "")].reset_index(drop=True)
+    return df
+
+
+def _sv_lignes_programmees(df: pd.DataFrame) -> pd.DataFrame:
+    d = df[(df["Date"] != "") & (df["Créneau horaire"] != "")]
+    stat = d["Statut"].map(_sv_norm)
+    return d[~stat.str.contains("nonprogramm|aprogrammer", regex=True)].reset_index(drop=True)
+
+
+def _sv_communes(valeur: Any) -> list[str]:
+    return [p for p in re.split(r"\s*[,;/]\s*", _sv_txt(valeur)) if p]
+
+
+def _sv_reference(df: pd.DataFrame):
+    jours, slots = {}, set()
+    for _, r in df.iterrows():
+        cle, jl, dl = _sv_info_date(r["Date"])
+        jours[cle] = (jl, dl)
+        slots.add(r["Créneau horaire"])
+    slots = sorted(slots, key=lambda s: (_sv_plage(s) or (9999, 9999), s))
+    return [(k, jours[k][0], jours[k][1]) for k in sorted(jours)], slots
+
+
+def _sv_grille(df: pd.DataFrame, promos_sel: list[str], portee: str = "tout", promo_unique: str | None = None) -> dict:
+    """promo_unique=None : grille globale (une matière commune = un seul bloc) ; sinon grille de la promotion."""
+    jours_l, slots = _sv_reference(df)
+    cibles = {_sv_norm(promo_unique)} if promo_unique else {_sv_norm(p) for p in promos_sel}
+    cells: dict = {}
+    couleurs: dict = {}
+    lignes = [r for _, r in df.iterrows() if _sv_norm(r["Promotion"]) in cibles]
+    est_commune = lambda r: bool(_sv_communes(r["Matière commune avec"]))
+    lignes = [r for r in lignes
+              if not (portee == "propres" and est_commune(r)) and not (portee == "communes" and not est_commune(r))]
+    if promo_unique:
+        for r in lignes:
+            cle = (_sv_info_date(r["Date"])[0], r["Créneau horaire"])
+            rows = [("Chargé de matière", r["Chargé de matière"] or "Non renseigné")]
+            if est_commune(r):
+                rows.append(("Matière commune avec", ", ".join(_sv_communes(r["Matière commune avec"]))))
+            cells.setdefault(cle, []).append({"titre": r["Matière"], "lignes": rows})
+        for lst in cells.values():
+            lst.sort(key=lambda b: b["titre"].casefold())
+        noms = sorted({b["titre"] for lst in cells.values() for b in lst}, key=str.casefold)
+        couleurs = {m: SV_PALETTE[i % len(SV_PALETTE)] for i, m in enumerate(noms)}
+        nom, titre, globale = _sv_txt(promo_unique), f"Promotion {promo_unique}", False
+    else:
+        groupes: dict = {}
+        for r in lignes:
+            groupes.setdefault((_sv_info_date(r["Date"])[0], r["Créneau horaire"]), []).append(r)
+        blocs = []
+        for (cle_date, creneau), rs in groupes.items():
+            parent = list(range(len(rs)))
+
+            def trouve(i):
+                while parent[i] != i:
+                    parent[i] = parent[parent[i]]
+                    i = parent[i]
+                return i
+
+            ens = [{_sv_norm(r["Promotion"])} | {_sv_norm(x) for x in _sv_communes(r["Matière commune avec"])} for r in rs]
+            for i in range(len(rs)):
+                for j in range(i + 1, len(rs)):
+                    if _sv_norm(rs[i]["Promotion"]) in ens[j] or _sv_norm(rs[j]["Promotion"]) in ens[i]:
+                        parent[trouve(i)] = trouve(j)
+            amas: dict = {}
+            for i, r in enumerate(rs):
+                amas.setdefault(trouve(i), []).append(r)
+            for membres in amas.values():
+                promos_b = sorted({m["Promotion"] for m in membres}
+                                  | {x for m in membres for x in _sv_communes(m["Matière commune avec"])}, key=_sv_cle_nat)
+                matieres, charges = [], []
+                for m in membres:
+                    if m["Matière"] not in matieres:
+                        matieres.append(m["Matière"])
+                    ch = m["Chargé de matière"] or "Non renseigné"
+                    if ch not in charges:
+                        charges.append(ch)
+                blocs.append((cle_date, creneau, promos_b, matieres, charges))
+        ordre = {p: i for i, p in enumerate(sorted({" / ".join(b[2]) for b in blocs}, key=_sv_cle_nat))}
+        for cle_date, creneau, promos_b, matieres, charges in blocs:
+            promos_txt = " / ".join(promos_b)
+            titre_bloc = f"{' / '.join(matieres)} ({promos_txt})"
+            cells.setdefault((cle_date, creneau), []).append({
+                "titre": titre_bloc, "lignes": [("Chargé de matière", " / ".join(charges))], "_promos": promos_txt})
+            couleurs[titre_bloc] = SV_PALETTE[ordre[promos_txt] % len(SV_PALETTE)]
+        for lst in cells.values():
+            lst.sort(key=lambda b: (_sv_cle_nat(b["_promos"]), b["titre"].casefold()))
+        nom, titre, globale = "Grille globale", "Grille globale — toutes les promotions", True
+    # sérialisation prête pour le HTML (couleurs résolues)
+    cells_js = {
+        f"{k}|{s}": [{"t": b["titre"], "l": [list(x) for x in b["lignes"]], "c": list(couleurs.get(b["titre"], SV_PALETTE[10]))}
+                      for b in lst]
+        for (k, s), lst in cells.items()
+    }
+    return {"name": nom, "title": titre, "global": globale,
+            "days": [list(j) for j in jours_l], "slots": slots,
+            "slotColors": [list(SV_COULEURS_HORAIRES[i % len(SV_COULEURS_HORAIRES)]) for i in range(len(slots))],
+            "cells": cells_js}
+
+
+def _sv_toutes_grilles(df: pd.DataFrame, promos: list[str]) -> dict:
+    """Grilles pour les trois filtres de matières : {'tout': [...], 'propres': [...], 'communes': [...]}."""
+    res = {}
+    for portee in ("tout", "propres", "communes"):
+        liste = [_sv_grille(df, promos, portee)] if promos else []
+        liste += [_sv_grille(df, promos, portee, promo_unique=p) for p in sorted(promos, key=_sv_cle_nat)]
+        res[portee] = [g for g in liste if g["cells"]]
+    return res
+
+
+SV_HTML = r"""<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>__TITLE__</title>
+<style>
+*{box-sizing:border-box} html,body{margin:0;width:100%;height:100%;font-family:Arial,Helvetica,sans-serif;background:#07111f;color:#f8fafc}
+body{display:flex;flex-direction:column;overflow:hidden}
+.top{padding:14px 24px;background:linear-gradient(115deg,#0f172a,#1e40af 70%,#0891b2);display:flex;align-items:center;justify-content:space-between;gap:16px;border-bottom:3px solid #38bdf8}
+.brand h1{margin:0;font-size:clamp(26px,2.2vw,46px);line-height:1.1} .brand p{margin:5px 0 0;color:#dbeafe;font-size:clamp(16px,1.2vw,24px)}
+.clock{font-size:clamp(26px,2.2vw,44px);font-weight:800;white-space:nowrap;text-align:right} .clock small{display:block;font-size:.5em;color:#dbeafe;margin-top:3px}
+.tools{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 22px;background:#081322;border-bottom:1px solid #263b54}
+.tools label{display:flex;flex-direction:row;align-items:center;gap:6px;color:#bfdbfe;font-size:14px;font-weight:700}
+select,button,input{font:inherit} select{min-width:150px;max-width:300px;padding:8px;background:#fff;color:#0f172a;border-radius:8px;border:1px solid #93c5fd}
+button{background:#0ea5e9;color:#001a2a;border:none;border-radius:8px;padding:8px 13px;font-weight:800;cursor:pointer;font-size:14px} button:hover{background:#7dd3fc}
+input[type=range]{width:120px} input[type=checkbox]{width:17px;height:17px;accent-color:#f59e0b}
+.status{margin-left:auto;color:#e2e8f0;font-weight:800;font-size:clamp(15px,1.1vw,22px)}
+.progress{height:5px;background:#0b1728;flex:0 0 auto} .progress i{display:block;height:100%;width:0;background:#38bdf8}
+.news-panel{display:flex;align-items:center;gap:18px;flex:0 0 auto;padding:9px 22px;background:linear-gradient(110deg,#422006,#78350f 48%,#1e293b);border-bottom:2px solid #fbbf24;max-height:150px;overflow:hidden}
+.news-panel[hidden]{display:none} .news-copy{min-width:0;flex:1;overflow:hidden}
+.news-category{display:inline-block;background:#fbbf24;color:#422006;padding:4px 9px;border-radius:5px;font-size:clamp(13px,.9vw,18px);font-weight:900;text-transform:uppercase;margin-right:10px}
+.news-title{font-size:clamp(18px,1.4vw,30px);font-weight:900;color:#fff}
+#newsBody{margin:4px 0 0;color:#fff7ed;font-size:clamp(14px,1.05vw,22px);white-space:pre-wrap;max-height:60px;overflow:hidden}
+#newsImage{max-height:90px;max-width:130px;object-fit:contain;border-radius:8px;background:#fff;padding:3px}
+#board{position:relative;flex:1;overflow:auto;padding:0 18px 30px;scrollbar-color:#38bdf8 #0f172a;scrollbar-width:thin}
+.ptitle{font-size:clamp(24px,2vw,42px);font-weight:900;color:#7dd3fc;margin:0;padding:14px 0 10px 2px}
+table.g{--fs:clamp(15px,1.2vw,27px);border-collapse:collapse;width:100%;table-layout:fixed;font-family:Arial,Helvetica,sans-serif;background:#fff}
+table.g.mid{--fs:clamp(14px,1.02vw,23px)} table.g.dense{--fs:clamp(12px,.8vw,19px)}
+table.g thead th{position:sticky;top:0;z-index:3;box-shadow:0 -12px 0 #07111f}
+table.g th{background:#1e3a8a;color:#fff;padding:12px 8px;border:1px solid #1e3a8a;text-align:center;font-size:clamp(17px,1.35vw,30px)}
+table.g th small{display:block;font-weight:400;font-size:.78em;margin-top:2px}
+table.g td.h{width:11%;text-align:center;font-weight:800;border:1px solid #94a3b8;vertical-align:middle;padding:8px 6px;font-size:clamp(17px,1.3vw,30px)}
+table.g td.c{border:1px solid #94a3b8;vertical-align:top;padding:6px;background:#fff}
+table.g td.e{border:1px solid #cbd5e1;background:#f8fafc}
+.blk{border-radius:7px;padding:7px 10px;margin:0 0 7px 0;color:#0f172a;line-height:1.35;font-size:var(--fs);overflow-wrap:break-word}
+.bt{font-weight:800;font-size:1.06em;margin-bottom:2px} .bl span{color:#475569} .bl b{font-weight:700}
+.empty{text-align:center;color:#cbd5e1;padding:60px 20px;font-size:clamp(24px,2.2vw,44px)}
+.foot{padding:7px 20px;background:#06101d;color:#8fa8c4;font-size:13px;display:flex;justify-content:space-between;gap:12px}
+@media(max-width:800px){.top{flex-direction:column;align-items:flex-start} table.g{table-layout:auto;min-width:900px}}
+</style></head>
+<body>
+<header class="top"><div class="brand"><h1>__TITLE__</h1><p id="subtitle">__SUBTITLE__</p></div><div class="clock"><span id="clock">--:--:--</span><small id="date"></small></div></header>
+<div class="tools">
+  <button id="prevBtn" type="button" title="Promotion précédente">◀</button>
+  <button id="pauseBtn" type="button">⏸ Pause</button>
+  <button id="nextBtn" type="button" title="Promotion suivante">▶</button>
+  <button id="fsBtn" type="button">⛶ Plein écran</button>
+  <label>Affichage <select id="view"></select></label>
+  <label>Matières <select id="portee"><option value="tout">Toutes (propres + communes)</option><option value="propres">Propres uniquement</option><option value="communes">Communes uniquement</option></select></label>
+  <label>Durée par promotion <input id="dur" type="range" min="5" max="90" step="5"><b id="durv"></b> s</label>
+  <label><input id="withGlobal" type="checkbox"> Inclure la grille globale</label>
+  <label><input id="hideEmpty" type="checkbox"> Masquer jours/horaires vides</label>
+  <span class="status" id="status"></span>
+</div>
+<div class="progress"><i id="bar"></i></div>
+<section class="news-panel" id="newsPanel" hidden>
+  <div class="news-copy"><span class="news-category" id="newsCategory">AVIS</span><strong class="news-title" id="newsTitle"></strong><p id="newsBody"></p></div>
+  <img id="newsImage" alt="" hidden>
+</section>
+<main id="board" aria-live="polite"></main>
+<footer class="foot"><span>Université Djillali Liabès · Faculté de Génie Électrique</span><span>Planning de surveillance des examens</span></footer>
+<script>
+const GRIDS=__GRIDS__;
+const NEWS=__NEWS__;
+const OPTS=__OPTS__;
+let portee=OPTS.portee, mode='auto', idx=0, elapsed=0, paused=false, last=0, dur=OPTS.dur, pageDur=OPTS.dur;
+const SCROLL_PX_S=45;
+function computeDur(){const max=Math.max(0,board.scrollHeight-board.clientHeight);pageDur=dur+(max>4?max/SCROLL_PX_S:0);}
+const board=document.getElementById('board'), statusEl=document.getElementById('status'), bar=document.getElementById('bar');
+const $=id=>document.getElementById(id);
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function natural(a,b){return String(a).localeCompare(String(b),'fr',{numeric:true,sensitivity:'base'});}
+function fillViews(){
+  const names=(GRIDS.tout||[]).map(g=>g.name);
+  const sel=$('view'); const prev=sel.value||'auto'; sel.innerHTML='';
+  const add=(v,t)=>{const o=document.createElement('option');o.value=v;o.textContent=t;sel.appendChild(o);};
+  add('auto','🔄 Défilement automatique des promotions');
+  names.forEach(n=>add(n,(n==='Grille globale'?'🌐 ':'🎓 ')+n));
+  sel.value=[...sel.options].some(o=>o.value===prev)?prev:'auto'; mode=sel.value;
+}
+function pages(){
+  const list=GRIDS[portee]||[];
+  if(mode==='auto'){return list.filter(g=>!g.global||$('withGlobal').checked);}
+  return list.filter(g=>g.name===mode);
+}
+function render(){
+  const list=pages();
+  if(!list.length){board.innerHTML='<div class="empty">Aucune épreuve à afficher avec ces choix.</div>';statusEl.textContent='';$('subtitle').textContent='';return;}
+  idx=((idx%list.length)+list.length)%list.length;
+  const g=list[idx], hide=$('hideEmpty').checked;
+  let days=g.days, slotIdx=g.slots.map((s,i)=>i);
+  if(hide){
+    days=g.days.filter(d=>g.slots.some(s=>(g.cells[d[0]+'|'+s]||[]).length));
+    slotIdx=slotIdx.filter(i=>g.days.some(d=>(g.cells[d[0]+'|'+g.slots[i]]||[]).length));
+  }
+  const cls=days.length>=9?' dense':(days.length>=6?' mid':'');
+  let h='<h2 class="ptitle">'+esc(g.title)+'</h2><table class="g'+cls+'"><thead><tr><th style="width:11%">Horaire</th>'+days.map(d=>'<th>'+esc(d[1])+'<small>'+esc(d[2])+'</small></th>').join('')+'</tr></thead><tbody>';
+  slotIdx.forEach(i=>{
+    const s=g.slots[i], col=g.slotColors[i];
+    h+='<tr><td class="h" style="background:'+col[0]+';color:'+col[1]+'">'+esc(s)+'</td>';
+    days.forEach(d=>{
+      const bl=g.cells[d[0]+'|'+s]||[];
+      if(!bl.length){h+='<td class="e"></td>';return;}
+      h+='<td class="c">'+bl.map(b=>'<div class="blk" style="background:'+b.c[0]+';border-left:6px solid '+b.c[1]+'"><div class="bt" style="color:'+b.c[1]+'">'+esc(b.t)+'</div>'+b.l.map(x=>'<div class="bl"><span>'+esc(x[0])+' :</span> <b>'+esc(x[1])+'</b></div>').join('')+'</div>').join('')+'</td>';
+    });
+    h+='</tr>';
+  });
+  h+='</tbody></table>';
+  board.innerHTML=h; board.scrollTop=0; computeDur();
+  $('subtitle').textContent=g.title+(mode==='auto'?' · '+(idx+1)+' / '+list.length:'');
+  statusEl.textContent=(mode==='auto'?'Défilement automatique · ':'')+(idx+1)+' / '+list.length;
+}
+function go(delta){idx+=delta;elapsed=0;render();}
+function frame(ts){
+  if(!last)last=ts; const dt=Math.min(100,ts-last)/1000; last=ts;
+  if(!paused){
+    elapsed+=dt;
+    const list=pages();
+    if(mode==='auto'&&list.length>1&&elapsed>=pageDur){idx++;elapsed=0;render();}
+    else if(elapsed>=pageDur){elapsed=0;}
+    const max=board.scrollHeight-board.clientHeight;
+    if(max>4){board.scrollTop=Math.min(1,Math.max(0,(elapsed-2)/Math.max(1,pageDur-4)))*max;}
+  }
+  bar.style.width=Math.min(100,elapsed/pageDur*100)+'%';
+  requestAnimationFrame(frame);
+}
+function tick(){const n=new Date();$('clock').textContent=n.toLocaleTimeString('fr-FR');$('date').textContent=n.toLocaleDateString('fr-FR',{weekday:'long',year:'numeric',month:'long',day:'numeric'});}
+$('portee').value=portee; $('dur').value=dur; $('durv').textContent=dur; $('withGlobal').checked=OPTS.withGlobal; $('hideEmpty').checked=OPTS.hideEmpty;
+$('view').addEventListener('change',()=>{mode=$('view').value;idx=0;elapsed=0;render();});
+$('portee').addEventListener('change',()=>{portee=$('portee').value;idx=0;elapsed=0;render();});
+$('dur').addEventListener('input',()=>{dur=Number($('dur').value);$('durv').textContent=dur;computeDur();});
+window.addEventListener('resize',computeDur);
+$('withGlobal').addEventListener('change',()=>{idx=0;elapsed=0;render();});
+$('hideEmpty').addEventListener('change',()=>{render();});
+$('prevBtn').addEventListener('click',()=>go(-1)); $('nextBtn').addEventListener('click',()=>go(1));
+$('pauseBtn').addEventListener('click',()=>{paused=!paused;$('pauseBtn').textContent=paused?'▶ Reprendre':'⏸ Pause';});
+$('fsBtn').addEventListener('click',()=>{if(!document.fullscreenElement)document.documentElement.requestFullscreen?.();else document.exitFullscreen?.();});
+document.addEventListener('keydown',e=>{if(e.key==='ArrowRight')go(1);else if(e.key==='ArrowLeft')go(-1);else if(e.key===' '){e.preventDefault();$('pauseBtn').click();}});
+function renderNews(i){
+  const p=$('newsPanel'); if(!NEWS.length){p.hidden=true;return;}
+  const it=NEWS[i%NEWS.length]; p.hidden=false;
+  $('newsCategory').textContent=it.category||'Avis'; $('newsTitle').textContent=it.title||'Information'; $('newsBody').textContent=it.body||'';
+  const img=$('newsImage'); img.hidden=true; img.removeAttribute('src');
+  if(it.attachment_data&&String(it.attachment_mime||'').startsWith('image/')){img.src=it.attachment_data;img.hidden=false;}
+}
+let ni=0; renderNews(ni); if(NEWS.length>1)setInterval(()=>{ni=(ni+1)%NEWS.length;renderNews(ni);},14000);
+fillViews(); setInterval(tick,1000); tick(); render(); requestAnimationFrame(frame);
+</script></body></html>"""
+
+
+def _page_html_surveillance(grilles: dict, title: str, subtitle: str, *, duree: int = 15, portee: str = "tout",
+                            avec_globale: bool = False, masquer_vides: bool = False,
+                            publications: list[dict] | None = None) -> str:
+    opts = {"dur": int(duree), "portee": portee, "withGlobal": bool(avec_globale), "hideEmpty": bool(masquer_vides)}
+    return (SV_HTML
+            .replace("__TITLE__", htmlmod.escape(title))
+            .replace("__SUBTITLE__", htmlmod.escape(subtitle))
+            .replace("__GRIDS__", json.dumps(grilles, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/"))
+            .replace("__NEWS__", _json_safe(_publications_pour_html(publications or [])))
+            .replace("__OPTS__", json.dumps(opts)))
+
+
+def _afficher_planning_surveillance() -> None:
+    st.subheader("📅 Planning de surveillance des examens")
+    televerse = st.file_uploader("📂 Téléverser le fichier Excel de programmation des examens (.xlsx)", type=["xlsx"], key="sv_upload")
+    data_sv, nom_sv = None, None
+    if televerse is not None:
+        data_sv, nom_sv = televerse.getvalue(), televerse.name
+    else:
+        candidats = [p for p in APP_DIR.glob("*.xlsx") if _sv_norm(p.name).startswith("programmationexamens")]
+        if candidats:
+            choisi = max(candidats, key=lambda p: p.stat().st_mtime)
+            data_sv, nom_sv = choisi.read_bytes(), choisi.name
+            st.info(f"Fichier chargé automatiquement : **{nom_sv}**. Téléversez un autre fichier pour le remplacer.")
+        else:
+            st.warning("Téléversez le fichier Excel de programmation des examens "
+                       "(colonnes : Promotion, Matière, Chargé de matière, Date, Jour, Créneau horaire, Matière commune avec, Statut).")
+            return
+    try:
+        df_all = _sv_df_depuis_excel(data_sv)
+    except Exception as exc:
+        st.error(f"Impossible de lire ce fichier Excel : {exc}")
+        return
+    df_sv = _sv_lignes_programmees(df_all)
+    if df_sv.empty:
+        st.warning("Aucune épreuve programmée (date et créneau horaire manquants).")
+        return
+    promos_dispo = sorted(df_sv["Promotion"].unique(), key=_sv_cle_nat)
+    jours_ex, creneaux_ex = _sv_reference(df_sv)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Épreuves programmées", len(df_sv))
+    m2.metric("Promotions", len(promos_dispo))
+    m3.metric("Jours d'examen", len(jours_ex))
+    m4.metric("Créneaux horaires", len(creneaux_ex))
+    st.caption(f"Fichier source : {nom_sv} · Le classeur original n'est jamais modifié.")
+
+    st.divider()
+    st.subheader("🎛️ Choisir le planning à afficher")
+    promos_sel = st.multiselect("🎓 Promotions à inclure", promos_dispo, default=promos_dispo, key="sv_promos")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        choix_portee = st.selectbox("📚 Matières à afficher",
+                                    ["Toutes (propres + communes)", "Propres uniquement", "Communes uniquement"], key="sv_portee")
+    with c2:
+        duree = st.slider("⏱ Durée d'affichage par promotion (secondes)", 5, 90, 15, 5, key="sv_duree")
+    with c3:
+        avec_globale = st.checkbox("🌐 Inclure la grille globale dans le défilement", value=False, key="sv_globale")
+        masquer_vides = st.checkbox("Masquer les jours et horaires vides", value=False, key="sv_vides")
+    portee = {"Toutes (propres + communes)": "tout", "Propres uniquement": "propres", "Communes uniquement": "communes"}[choix_portee]
+    if not promos_sel:
+        st.info("Sélectionnez au moins une promotion.")
+        return
+    grilles = _sv_toutes_grilles(df_sv, promos_sel)
+    if not grilles.get(portee):
+        st.warning("Aucune épreuve ne correspond à ces choix.")
+        return
+    publications_sv = [p for p in _charger_publications() if _publication_en_cours(p)]
+    titre = "Planning de surveillance des examens — Faculté de génie électrique - UDL-SBA"
+    sous = f"{len(promos_sel)} promotion(s) · défilement automatique"
+    tv = _page_html_surveillance(grilles, titre, sous, duree=duree, portee=portee, avec_globale=avec_globale,
+                                 masquer_vides=masquer_vides, publications=publications_sv)
+    st.subheader("📺 Aperçu de l'affichage TV")
+    components.html(tv, height=760, scrolling=False)
+    st.caption("Les promotions défilent automatiquement ; flèches ◀ ▶ pour changer à la main, barre d'espace pour mettre en pause, "
+               "bouton « Plein écran » pour la TV.")
+    st.divider()
+    st.subheader("💾 Télécharger l'affichage pour TV")
+    st.download_button("📥 Télécharger le fichier HTML autonome (planning de surveillance) pour clé USB",
+                       data=tv.encode("utf-8"), file_name="Planning_Surveillance_TV_USB.html", mime="text/html", type="primary")
+    st.download_button("📥 Télécharger les données Excel chargées", data=data_sv, file_name=Path(nom_sv or "Programmation_Examens.xlsx").name,
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
 st.markdown(f"""<div class="tv-intro"><h1>📺 {APP_TITLE}</h1><p>Affichage plein écran, défilement automatique et version HTML autonome pour clé USB.</p></div>""", unsafe_allow_html=True)
+type_affichage = st.radio(
+    "🔀 Type d'affichage",
+    ["📖 Emploi du temps", "📅 Planning de surveillance (examens)"],
+    horizontal=True, key="edt_tv_type_affichage",
+    help="Basculez entre l'affichage des emplois du temps et celui du planning de surveillance des examens.",
+)
+if type_affichage.startswith("📅"):
+    _afficher_planning_surveillance()
+    st.stop()
 uploaded = st.file_uploader("📂 Téléverser le fichier Excel des emplois du temps (.xlsx)", type=["xlsx"])
 data_bytes, source_name = None, None
 if uploaded is not None:
