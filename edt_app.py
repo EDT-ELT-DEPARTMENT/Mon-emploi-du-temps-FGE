@@ -1010,12 +1010,21 @@ st.markdown(hide_st_style, unsafe_allow_html=True)
 MODE_SUPABASE = False
 supabase = None
 
+def _creer_client_sb(url, key):
+    """create_client avec timeout court (8 s) : la page ne reste plus bloquée si Supabase est lent/injoignable."""
+    try:
+        from supabase.lib.client_options import ClientOptions as _CO
+        return create_client(url, key, options=_CO(postgrest_client_timeout=8))
+    except Exception:
+        return create_client(url, key)
+
+
 if create_client:
     try:
         SUPABASE_URL = st.secrets.get("SUPABASE_URL", "")
         SUPABASE_KEY = st.secrets.get("SUPABASE_KEY", "")
         if SUPABASE_URL and SUPABASE_KEY:
-            supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+            supabase = _creer_client_sb(SUPABASE_URL, SUPABASE_KEY)
             MODE_SUPABASE = True
     except Exception:
         pass
@@ -1024,6 +1033,781 @@ if create_client:
 # CONSTANTES COMMUNES
 # =============================================================================
 _BASE_DIR = Path(__file__).parent.resolve()
+
+# =============================================================================
+# 📅 PLANNING DES EXAMENS — GRILLE COLORÉE PAR PROMOTION
+#    Horaires en vertical, jours en horizontal ; mêmes options d'affichage,
+#    mêmes couleurs et mêmes tailles de police que l'ancienne version.
+#    Source : classeur « Programmation_Examens_*.xlsx » (feuille « Planning global »).
+# =============================================================================
+import html as _html_grp
+from xml.sax.saxutils import escape as _xml_escape_grp
+
+_GX_JOURS_FR = ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"]
+_GX_COLS = ["Promotion", "Matière", "Chargé de matière", "Date", "Jour",
+            "Créneau horaire", "Matière commune avec", "Statut"]
+_GX_TABLE = "programmation_examens_store"
+_GX_ID_DB = 10          # ligne réservée à cette vue dans la table Supabase (optionnelle)
+
+_GX_PALETTE = [
+    ("#DBEAFE", "#1D4ED8"), ("#DCFCE7", "#15803D"), ("#FEF3C7", "#B45309"), ("#FCE7F3", "#BE185D"),
+    ("#EDE9FE", "#6D28D9"), ("#CFFAFE", "#0E7490"), ("#FFEDD5", "#C2410C"), ("#E0E7FF", "#4338CA"),
+    ("#FEE2E2", "#B91C1C"), ("#ECFCCB", "#4D7C0F"), ("#F1F5F9", "#334155"), ("#FAE8FF", "#A21CAF"),
+]
+
+def _gx_couleur(g, titre):
+    return g["couleurs"].get(titre, _GX_PALETTE[10])
+
+_GX_COULEURS_HORAIRES = [
+    ("#1D4ED8", "#FFFFFF"), ("#15803D", "#FFFFFF"), ("#B45309", "#FFFFFF"),
+    ("#BE185D", "#FFFFFF"), ("#6D28D9", "#FFFFFF"), ("#0E7490", "#FFFFFF"),
+]
+
+def _gx_couleur_horaire(g, slot):
+    try:
+        i = g["slots"].index(slot)
+    except ValueError:
+        i = 0
+    return _GX_COULEURS_HORAIRES[i % len(_GX_COULEURS_HORAIRES)]
+
+def _gx_lignes_compactes(bloc):
+    """Lignes d'un bloc sans répéter le chargé de matière à chaque lieu.
+    Retourne [(libellé, valeur, nouveau_lieu)] ; nouveau_lieu = True à partir du 2e lieu."""
+    sortie, vus_charge, nb_lieux = [], set(), 0
+    for lab, val in bloc["lignes"]:
+        if lab == "Chargé de matière":
+            if val in vus_charge:
+                continue
+            vus_charge.add(val)
+        nouveau = False
+        if lab == "Lieu":
+            nb_lieux += 1
+            nouveau = nb_lieux > 1
+        sortie.append((lab, val, nouveau))
+    return sortie
+
+def _gx_police_pdf():
+    """(normale, gras) : police TrueType (accents, μ, ’) si disponible, sinon Helvetica."""
+    try:
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+        paires = [
+            ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+            ("C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/arialbd.ttf"),
+            ("/Library/Fonts/Arial.ttf", "/Library/Fonts/Arial Bold.ttf"),
+            ("/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+        ]
+        for normal, gras in paires:
+            if os.path.exists(normal) and os.path.exists(gras):
+                if "SurvF" not in pdfmetrics.getRegisteredFontNames():
+                    pdfmetrics.registerFont(TTFont("SurvF", normal))
+                    pdfmetrics.registerFont(TTFont("SurvF-B", gras))
+                    pdfmetrics.registerFontFamily("SurvF", normal="SurvF", bold="SurvF-B",
+                                                  italic="SurvF", boldItalic="SurvF-B")
+                return "SurvF", "SurvF-B"
+    except Exception:
+        pass
+    return "Helvetica", "Helvetica-Bold"
+
+def _gx_html_table(g):
+    e = _html_grp.escape
+    th = ("background:#1e3a8a;color:#ffffff;padding:10px 16px;border:1px solid #1e3a8a;"
+          "font-size:14px;text-align:center;white-space:nowrap;")
+    td_plein = "background:#ffffff;border:1px solid #94a3b8;padding:6px;vertical-align:top;min-width:190px;"
+    td_vide = "background:#f8fafc;border:1px solid #cbd5e1;padding:6px;vertical-align:top;min-width:190px;"
+    h = ['<div style="overflow-x:auto;margin:8px 0 16px 0;">',
+         '<table style="border-collapse:collapse;width:auto;table-layout:auto;'
+         'font-family:Arial,Helvetica,sans-serif;">',
+         '<thead><tr><th style="' + th + '">Horaire</th>']
+    for _k, jl, dl in g["jours"]:
+        h.append(f'<th style="{th}"><div>{e(jl)}</div><div style="font-size:12px;font-weight:400;">{e(dl)}</div></th>')
+    h.append("</tr></thead><tbody>")
+    for s in g["slots"]:
+        hbg, hfg = _gx_couleur_horaire(g, s)
+        h.append(f'<tr><td style="background:{hbg};color:{hfg};font-weight:700;text-align:center;padding:8px 12px;'
+                 f'border:1px solid #94a3b8;white-space:nowrap;vertical-align:middle;font-size:14px;">{e(s)}</td>')
+        for k, _jl, _dl in g["jours"]:
+            blocs = g["cells"].get((k, s), [])
+            if not blocs:
+                h.append(f'<td style="{td_vide}"></td>')
+                continue
+            inner = []
+            for b in blocs:
+                bg, fg = _gx_couleur(g, b["titre"])
+                lignes = "".join(
+                    f'<div style="{"margin-top:6px;" if nouveau else ""}"><span style="color:#475569;">{e(lab)} :</span> '
+                    f'<span style="font-weight:600;">{e(val)}</span></div>'
+                    for lab, val, nouveau in _gx_lignes_compactes(b)
+                )
+                inner.append(
+                    f'<div style="background:{bg};border-left:5px solid {fg};border-radius:6px;'
+                    f'padding:6px 9px;margin:0 0 6px 0;color:#0f172a;font-size:12.5px;line-height:1.4;">'
+                    f'<div style="font-weight:700;color:{fg};font-size:13px;">{e(b["titre"])}</div>{lignes}</div>'
+                )
+            h.append(f'<td style="{td_plein}">{"".join(inner)}</td>')
+        h.append("</tr>")
+    h.append("</tbody></table></div>")
+    return "".join(h)
+
+def _gx_excel_feuille(wb, ws, g):
+    """Grille colorée : horaires en lignes (verticalement), jours en colonnes (horizontalement).
+    Une cellule colorée par matière ; largeurs et hauteurs adaptées au contenu."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    try:
+        from openpyxl.cell.rich_text import CellRichText, TextBlock
+        from openpyxl.cell.text import InlineFont
+        riche = True
+    except Exception:          # anciennes versions d'openpyxl : texte simple
+        riche = False
+
+    _base_nom = g.get("feuille") or g["titre"].replace("EDT de surveillance — ", "")
+    _base_nom = (re.sub(r"[\\/*?:\[\]]", "_", _base_nom)[:31]).strip() or "EDT"
+    _pris = {s.casefold() for s in wb.sheetnames if s != ws.title}
+    _nom, _n = _base_nom, 2
+    while _nom.casefold() in _pris:
+        _suf = f" ({_n})"
+        _nom, _n = _base_nom[:31 - len(_suf)] + _suf, _n + 1
+    ws.title = _nom
+    ws.sheet_view.showGridLines = False
+    slots, jours, cells = g["slots"], g["jours"], g["cells"]
+    nb_col = 1 + len(jours)
+    fin = Side(style="thin", color="94A3B8")
+    epais = Side(style="medium", color="1E3A8A")
+    bord = Border(left=fin, right=fin, top=fin, bottom=fin)
+
+    def _hex(c):
+        return c.lstrip("#").upper()
+
+    def _nb_lignes(texte, largeur, taille=10):
+        cap = max(6, int((largeur - 1) / (taille / 10.0)))
+        total = 0
+        for para in texte.split("\n"):
+            mots, cur, n = para.split(" "), 0, 1
+            for mot in mots:
+                if cur == 0:
+                    cur = len(mot)
+                elif cur + 1 + len(mot) <= cap:
+                    cur += 1 + len(mot)
+                else:
+                    n += 1
+                    cur = len(mot)
+                while cur > cap:
+                    n += 1
+                    cur -= cap
+            total += n
+        return total
+
+    def _texte_bloc(b):
+        lignes = []
+        for lab, val, nouveau in _gx_lignes_compactes(b):
+            lignes.append(("\n" if nouveau else "") + f"{lab} : {val}")
+        return "\n".join([b["titre"]] + lignes)
+
+    # largeur des colonnes adaptée au contenu (bornée)
+    largeurs = [16]
+    for k, _jl, _dl in jours:
+        m = 24
+        for s in slots:
+            for b in cells.get((k, s), []):
+                m = max(m, min(len(b["titre"]) * 0.95 + 4, 50))
+                for ligne in _texte_bloc(b).split("\n"):
+                    m = max(m, min(len(ligne) * 0.9 + 3, 50))
+        largeurs.append(round(m, 1))
+    for i, w in enumerate(largeurs, 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+
+    # titre et sous-titre
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=nb_col)
+    c = ws.cell(1, 1, g["titre"])
+    c.font = Font(name="Arial", bold=True, size=15, color="FFFFFF")
+    c.fill = PatternFill("solid", fgColor="1E3A8A")
+    c.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 30
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=nb_col)
+    c = ws.cell(2, 1, g["sous_titre"])
+    c.font = Font(name="Arial", italic=True, size=10, color="1E293B")
+    c.fill = PatternFill("solid", fgColor="E2E8F0")
+    c.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[2].height = 19
+
+    # en-tête : jours en horizontal
+    hr = 3
+    c = ws.cell(hr, 1, "Horaire")
+    c.font = Font(name="Arial", bold=True, color="FFFFFF", size=11)
+    c.fill = PatternFill("solid", fgColor="0F172A")
+    c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    c.border = bord
+    for j, (_k, jl, dl) in enumerate(jours, 2):
+        c = ws.cell(hr, j, f"{jl}\n{dl}" if dl else jl)
+        c.font = Font(name="Arial", bold=True, color="FFFFFF", size=11)
+        c.fill = PatternFill("solid", fgColor="1E3A8A")
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = bord
+    ws.row_dimensions[hr].height = 34
+
+    # corps : horaires en vertical, une sous-ligne par matière simultanée
+    r = hr + 1
+    for s in slots:
+        n = max([len(cells.get((k, s), [])) for k, _jl, _dl in jours] + [1])
+        hbg, hfg = _gx_couleur_horaire(g, s)
+        premiere = r
+        for i in range(n):
+            haut = 30
+            for j, (k, _jl, _dl) in enumerate(jours, 2):
+                blocs = cells.get((k, s), [])
+                cel = ws.cell(r, j)
+                if i >= len(blocs):
+                    cel.fill = PatternFill("solid", fgColor="F8FAFC")
+                    cel.border = bord
+                    continue
+                b = blocs[i]
+                bg, fg = _gx_couleur(g, b["titre"])
+                cel.fill = PatternFill("solid", fgColor=_hex(bg))
+                cel.border = Border(left=Side(style="medium", color=_hex(fg)), right=fin, top=fin, bottom=fin)
+                cel.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+                texte = _texte_bloc(b)
+                if riche:
+                    blocs_txt = [TextBlock(InlineFont(rFont="Arial", sz=10, b=True, color=_hex(fg)), b["titre"])]
+                    for lab, val, nouveau in _gx_lignes_compactes(b):
+                        blocs_txt.append(TextBlock(InlineFont(rFont="Arial", sz=9, color="475569"),
+                                                   ("\n\n" if nouveau else "\n") + f"{lab} : "))
+                        blocs_txt.append(TextBlock(InlineFont(rFont="Arial", sz=9, b=True, color="0F172A"), val))
+                    cel.value = CellRichText(*blocs_txt)
+                else:
+                    cel.value = texte
+                    cel.font = Font(name="Arial", size=9, color="0F172A")
+                haut = max(haut, 11.8 * _nb_lignes(texte, largeurs[j - 1], 9) + 8)
+            ws.row_dimensions[r].height = min(round(haut, 1), 409)
+            r += 1
+        # cellule d'horaire fusionnée sur toutes les sous-lignes
+        if n > 1:
+            ws.merge_cells(start_row=premiere, start_column=1, end_row=premiere + n - 1, end_column=1)
+        c0 = ws.cell(premiere, 1, s)
+        c0.font = Font(name="Arial", bold=True, color=_hex(hfg), size=11)
+        c0.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        for rr in range(premiere, premiere + n):
+            ws.cell(rr, 1).fill = PatternFill("solid", fgColor=_hex(hbg))
+            ws.cell(rr, 1).border = Border(left=fin, right=fin,
+                                           top=fin if rr == premiere else None,
+                                           bottom=fin if rr == premiere + n - 1 else None)
+        for cc in range(1, nb_col + 1):          # trait épais entre créneaux
+            ce = ws.cell(premiere, cc)
+            ce.border = Border(left=ce.border.left, right=ce.border.right, top=epais, bottom=ce.border.bottom)
+
+    ws.freeze_panes = ws.cell(hr + 1, 2)
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.paperSize = 8 if len(jours) > 6 else 9      # A3 si beaucoup de jours, sinon A4
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.print_title_rows = f"{hr}:{hr}"
+    ws.page_margins.left = ws.page_margins.right = 0.4
+
+def _gx_excel_bytes(g, grilles_sup=None):
+    """Classeur Excel : une feuille colorée par grille (horaires en lignes, jours en colonnes).
+    `g` = grille principale ; `grilles_sup` = grilles supplémentaires (une feuille chacune)."""
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    _gx_excel_feuille(wb, ws, g)
+    for g2 in (grilles_sup or []):
+        _gx_excel_feuille(wb, wb.create_sheet(), g2)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+def _gx_pdf_bytes(g, grilles_sup=None):
+    """PDF en grille colorée : horaires en lignes, jours en colonnes (A3 si plus de 6 jours).
+    Une page (ou plus) par grille : `g` puis `grilles_sup`."""
+    from reportlab.lib.pagesizes import A4, A3, landscape
+    from reportlab.lib import colors as rl_colors
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import cm as rl_cm
+    from reportlab.lib.enums import TA_CENTER
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak
+
+    x = _xml_escape_grp
+    toutes = [t for t in [g] + list(grilles_sup or []) if t["slots"] and t["jours"]]
+    if not toutes:
+        return None
+    f_n, f_b = _gx_police_pdf()
+    buf = io.BytesIO()
+    page = landscape(A3) if max(len(t["jours"]) for t in toutes) > 6 else landscape(A4)
+    marge = 1 * rl_cm
+    doc = SimpleDocTemplate(buf, pagesize=page, leftMargin=marge, rightMargin=marge,
+                            topMargin=marge, bottomMargin=marge, title=toutes[0]["titre"])
+    hexc = rl_colors.HexColor
+
+    def _pdf_une_grille(g):
+        slots, jours, cells = g["slots"], g["jours"], g["cells"]
+        taille = 8.2 if len(jours) > 6 else 8.8
+        st_titre = ParagraphStyle("surv_t", fontName=f_b, fontSize=16, leading=19, textColor=hexc("#1e3a8a"), spaceAfter=3)
+        st_sous = ParagraphStyle("surv_s", fontName=f_n, fontSize=9, leading=11, textColor=hexc("#475569"), spaceAfter=8)
+        st_head = ParagraphStyle("surv_h", fontName=f_b, fontSize=10, leading=12, textColor=rl_colors.white, alignment=TA_CENTER)
+        st_pied = ParagraphStyle("surv_p", fontName=f_n, fontSize=7.5, leading=9, textColor=hexc("#64748b"), alignment=TA_CENTER)
+        st_cell = ParagraphStyle("surv_c", fontName=f_n, fontSize=taille, leading=taille * 1.28, textColor=hexc("#0f172a"))
+
+        largeur_utile = page[0] - 2 * marge
+        w_h = 2.8 * rl_cm
+        poids = []
+        for k, _jl, _dl in jours:
+            m = 24
+            for s in slots:
+                for b in cells.get((k, s), []):
+                    m = max(m, len(b["titre"]) * 0.9, *[len(f"{l} : {v}") for l, v, _n in _gx_lignes_compactes(b)] or [0])
+            poids.append(min(m, 55))
+        reste = largeur_utile - w_h
+        col_w = [w_h] + [reste * p / sum(poids) for p in poids]
+
+        data = [[Paragraph("Horaire", st_head)] + [
+            Paragraph(f"{x(jl)}<br/>{x(dl)}" if dl else x(jl), st_head) for _k, jl, dl in jours]]
+        sty = [
+            ("BACKGROUND", (0, 0), (0, 0), hexc("#0f172a")),
+            ("BACKGROUND", (1, 0), (-1, 0), hexc("#1e3a8a")),
+            ("GRID", (0, 0), (-1, -1), 0.5, hexc("#94a3b8")),
+            ("VALIGN", (0, 0), (-1, 0), "MIDDLE"),
+            ("VALIGN", (0, 1), (0, -1), "MIDDLE"),
+            ("VALIGN", (1, 1), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5), ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ]
+        ri = 1
+        for s in slots:
+            n = max([len(cells.get((k, s), [])) for k, _jl, _dl in jours] + [1])
+            hbg, hfg = _gx_couleur_horaire(g, s)
+            st_h = ParagraphStyle("surv_hz" + hbg.lstrip("#"), fontName=f_b, fontSize=10.5, leading=12.5,
+                                  textColor=hexc(hfg), alignment=TA_CENTER)
+            premiere = ri
+            for i in range(n):
+                ligne = [Paragraph(x(s), st_h)]           # l'horaire est répété sur chaque sous-ligne
+                sty.append(("BACKGROUND", (0, ri), (0, ri), hexc(hbg)))
+                for j, (k, _jl, _dl) in enumerate(jours, 1):
+                    blocs = cells.get((k, s), [])
+                    if i >= len(blocs):
+                        ligne.append("")
+                        sty.append(("BACKGROUND", (j, ri), (j, ri), hexc("#f8fafc")))
+                        continue
+                    b = blocs[i]
+                    bg, fg = _gx_couleur(g, b["titre"])
+                    corps = f'<font name="{f_b}" color="{fg}">{x(b["titre"])}</font>'
+                    for lab, val, nouveau in _gx_lignes_compactes(b):
+                        corps += ("<br/><br/>" if nouveau else "<br/>") + f'<font color="#475569">{x(lab)} :</font> <font name="{f_b}">{x(val)}</font>'
+                    ligne.append(Paragraph(corps, st_cell))
+                    sty.append(("BACKGROUND", (j, ri), (j, ri), hexc(bg)))
+                    sty.append(("LINEBEFORE", (j, ri), (j, ri), 2.4, hexc(fg)))
+                data.append(ligne)
+                ri += 1
+            sty.append(("LINEABOVE", (0, premiere), (-1, premiere), 1.8, hexc("#1e3a8a")))
+        table = Table(data, colWidths=col_w, repeatRows=1)
+        table.setStyle(TableStyle(sty))
+        return [
+            Paragraph(x(g["titre"]), st_titre), Paragraph(x(g["sous_titre"]), st_sous), table,
+            Spacer(1, 0.3 * rl_cm),
+            Paragraph("Plateforme de gestion des EDTs - Département d'Électrotechnique - UDL-SBA", st_pied),
+        ]
+
+    story = []
+    for _i_g, _gr in enumerate(toutes):
+        if _i_g:
+            story.append(PageBreak())
+        story.extend(_pdf_une_grille(_gr))
+    doc.build(story)
+    return buf.getvalue()
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Outils texte / dates
+# ─────────────────────────────────────────────────────────────────────────────
+def _gx_txt(v):
+    if v is None:
+        return ""
+    try:
+        if pd.isna(v):
+            return ""
+    except Exception:
+        pass
+    return re.sub(r"\s+", " ", str(v)).strip()
+
+
+def _gx_norm(v):
+    s = unicodedata.normalize("NFKD", _gx_txt(v))
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", "", s.lower())
+
+
+def _gx_cle_nat(v):
+    return [int(t) if t.isdigit() else t.casefold() for t in re.split(r"(\d+)", _gx_txt(v))]
+
+
+def _gx_info_date(txt):
+    """(clé de tri ISO, nom du jour, date jj/mm/aaaa)."""
+    t = _gx_txt(txt)
+    d = None
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", t)
+    if m:
+        try:
+            d = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            d = None
+    if d is None:
+        m = re.search(r"(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})", t)
+        if m:
+            try:
+                d = datetime(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+            except ValueError:
+                d = None
+    if d is None:
+        return "9999-" + _gx_norm(t), t, ""
+    return d.strftime("%Y-%m-%d"), _GX_JOURS_FR[d.weekday()], d.strftime("%d/%m/%Y")
+
+
+def _gx_plage(creneau):
+    """(début, fin) en minutes d'un créneau « 08h30 - 10h30 » ; None si illisible."""
+    h = re.findall(r"(\d{1,2})\s*[hH:]\s*(\d{2})?", _gx_txt(creneau))
+    if len(h) >= 2:
+        a = int(h[0][0]) * 60 + int(h[0][1] or 0)
+        b = int(h[1][0]) * 60 + int(h[1][1] or 0)
+        return (a, b)
+    if len(h) == 1:
+        a = int(h[0][0]) * 60 + int(h[0][1] or 0)
+        return (a, a)
+    return None
+
+
+def _gx_nom_fichier(txt):
+    s = unicodedata.normalize("NFKD", _gx_txt(txt))
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", s).strip("_") or "Grille"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Chargement des données (Supabase facultatif → fichier du dépôt → téléversement)
+# ─────────────────────────────────────────────────────────────────────────────
+def _gx_df_depuis_excel(source):
+    """Lit le classeur de programmation. Feuille « Planning global » si elle existe,
+    sinon concaténation des feuilles par promotion."""
+    xl = pd.ExcelFile(source)
+    feuilles = {nom: nom for nom in xl.sheet_names}
+    choix = next((n for n in xl.sheet_names if _gx_norm(n) == "planningglobal"), None)
+    if choix:
+        df = xl.parse(choix, dtype=str)
+    else:
+        parts = []
+        for n in xl.sheet_names:
+            if "commun" in _gx_norm(n):
+                continue
+            d = xl.parse(n, dtype=str)
+            if {"Promotion", "Matière"}.issubset({str(c).strip() for c in d.columns}):
+                parts.append(d)
+        if not parts:
+            raise ValueError("aucune feuille de programmation reconnue (colonnes Promotion / Matière / Date / Créneau horaire)")
+        df = pd.concat(parts, ignore_index=True)
+    df.columns = [str(c).strip() for c in df.columns]
+    return _gx_normaliser_df(df)
+
+
+def _gx_normaliser_df(df):
+    renom = {}
+    for c in df.columns:
+        n = _gx_norm(c)
+        if n == "promotion":
+            renom[c] = "Promotion"
+        elif n.startswith("mati") and "commun" not in n:
+            renom[c] = "Matière"
+        elif "charg" in n:
+            renom[c] = "Chargé de matière"
+        elif n == "date":
+            renom[c] = "Date"
+        elif n == "jour":
+            renom[c] = "Jour"
+        elif "cr" in n and "neau" in n or n in ("horaire", "heure", "creneau"):
+            renom[c] = "Créneau horaire"
+        elif "commun" in n:
+            renom[c] = "Matière commune avec"
+        elif n == "statut":
+            renom[c] = "Statut"
+    df = df.rename(columns=renom)
+    for c in _GX_COLS:
+        if c not in df.columns:
+            df[c] = ""
+    df = df[_GX_COLS].copy()
+    for c in _GX_COLS:
+        df[c] = df[c].map(_gx_txt)
+    df = df[(df["Promotion"] != "") & (df["Matière"] != "")].reset_index(drop=True)
+    return df
+
+
+def _gx_fichier_depot():
+    """Classeur « Programmation_Examens*.xlsx » le plus récent du dépôt (ou None)."""
+    try:
+        cands = [p for p in Path(_BASE_DIR).glob("*.xlsx")
+                 if _gx_norm(p.name).startswith("programmationexamens")]
+        return max(cands, key=lambda p: p.stat().st_mtime) if cands else None
+    except Exception:
+        return None
+
+
+def _gx_db_lire():
+    if not (MODE_SUPABASE and supabase is not None):
+        return None, ""
+    try:
+        rep = supabase.table(_GX_TABLE).select("data").eq("id", _GX_ID_DB).limit(1).execute()
+        lignes = rep.data or []
+        if lignes:
+            d = lignes[0].get("data") or {}
+            recs = d.get("records") or []
+            if recs:
+                return _gx_normaliser_df(pd.DataFrame(recs)), _gx_txt(d.get("fichier"))
+    except Exception:
+        pass
+    return None, ""
+
+
+def _gx_db_ecrire(df, nom_fichier):
+    if not (MODE_SUPABASE and supabase is not None):
+        return False
+    try:
+        supabase.table(_GX_TABLE).upsert(
+            {"id": _GX_ID_DB,
+             "data": {"fichier": nom_fichier, "records": df.to_dict("records")},
+             "updated_at": datetime.now(timezone.utc).isoformat()},
+            on_conflict="id").execute()
+        return True
+    except Exception:
+        return False
+
+
+@st.cache_data(show_spinner=False, ttl=300)
+def _gx_charger_depot(chemin, mtime):
+    return _gx_df_depuis_excel(chemin)
+
+
+def _gx_charger():
+    """Retourne (DataFrame ou None, libellé de la source)."""
+    if st.session_state.get("_gx_df_session") is not None:
+        return st.session_state["_gx_df_session"], st.session_state.get("_gx_src_session", "fichier téléversé")
+    df, nom = _gx_db_lire()
+    if df is not None and not df.empty:
+        return df, f"base de données ({nom or 'programmation enregistrée'})"
+    p = _gx_fichier_depot()
+    if p is not None:
+        try:
+            return _gx_charger_depot(str(p), p.stat().st_mtime), f"fichier « {p.name} »"
+        except Exception as exc:
+            st.error(f"❌ Lecture de « {p.name} » impossible : {exc}")
+    return None, ""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Construction des grilles (même structure que l'ancienne version)
+# ─────────────────────────────────────────────────────────────────────────────
+def _gx_communes(valeur):
+    return [p for p in re.split(r"\s*[,;/]\s*", _gx_txt(valeur)) if p]
+
+
+def _gx_lignes_programmees(df):
+    d = df[(df["Date"] != "") & (df["Créneau horaire"] != "")]
+    stat = d["Statut"].map(_gx_norm)
+    return d[~stat.str.contains("nonprogramm|aprogrammer", regex=True)]
+
+
+def _gx_reference(df):
+    jours, slots = {}, set()
+    for _, r in df.iterrows():
+        cle, jl, dl = _gx_info_date(r["Date"])
+        jours[cle] = (jl, dl)
+        slots.add(r["Créneau horaire"])
+    slots = sorted(slots, key=lambda s: (_gx_plage(s) or (9999, 9999), s))
+    return [(k, jours[k][0], jours[k][1]) for k in sorted(jours)], slots
+
+
+def _gx_promos(df):
+    return sorted({p for p in df["Promotion"]}, key=_gx_cle_nat)
+
+
+def _gx_grille(df, promos_sel, portee="tout", promo_unique=None):
+    """promo_unique=None : grille globale (une matière commune = un seul bloc) ;
+    promo_unique="X"   : grille de la promotion X."""
+    jours_l, slots = _gx_reference(df)
+    cibles = {_gx_norm(promo_unique)} if promo_unique else {_gx_norm(p) for p in promos_sel}
+    cells, couleurs = {}, {}
+    lignes = [r for _, r in df.iterrows() if _gx_norm(r["Promotion"]) in cibles]
+
+    def _est_commune(r):
+        return bool(_gx_communes(r["Matière commune avec"]))
+
+    lignes = [r for r in lignes
+              if not (portee == "propres" and _est_commune(r))
+              and not (portee == "communes" and not _est_commune(r))]
+
+    if promo_unique:
+        for r in lignes:
+            cle = (_gx_info_date(r["Date"])[0], r["Créneau horaire"])
+            rows = [("Chargé de matière", r["Chargé de matière"] or "Non renseigné")]
+            if _est_commune(r):
+                rows.append(("Matière commune avec", ", ".join(_gx_communes(r["Matière commune avec"]))))
+            cells.setdefault(cle, []).append({"titre": r["Matière"], "lignes": rows})
+        for lst in cells.values():
+            lst.sort(key=lambda b: b["titre"].casefold())
+        noms = sorted({b["titre"] for lst in cells.values() for b in lst}, key=str.casefold)
+        couleurs = {m: _GX_PALETTE[i % len(_GX_PALETTE)] for i, m in enumerate(noms)}
+        titre = f"Planning des examens — Promotion {promo_unique}"
+        feuille = _gx_txt(promo_unique)
+    else:
+        # fusion des épreuves communes : mêmes date/créneau et promotions liées entre elles
+        groupes = {}
+        for r in lignes:
+            groupes.setdefault((_gx_info_date(r["Date"])[0], r["Créneau horaire"]), []).append(r)
+        blocs = []
+        for (cle_date, creneau), rs in groupes.items():
+            parent = list(range(len(rs)))
+
+            def trouve(i):
+                while parent[i] != i:
+                    parent[i] = parent[parent[i]]
+                    i = parent[i]
+                return i
+
+            ens = [{_gx_norm(r["Promotion"])} | {_gx_norm(x) for x in _gx_communes(r["Matière commune avec"])} for r in rs]
+            for i in range(len(rs)):
+                for j in range(i + 1, len(rs)):
+                    if _gx_norm(rs[i]["Promotion"]) in ens[j] or _gx_norm(rs[j]["Promotion"]) in ens[i]:
+                        parent[trouve(i)] = trouve(j)
+            amas = {}
+            for i, r in enumerate(rs):
+                amas.setdefault(trouve(i), []).append(r)
+            for membres in amas.values():
+                promos_b = sorted({m["Promotion"] for m in membres}
+                                  | {x for m in membres for x in _gx_communes(m["Matière commune avec"])},
+                                  key=_gx_cle_nat)
+                matieres, charges = [], []
+                for m in membres:
+                    if m["Matière"] not in matieres:
+                        matieres.append(m["Matière"])
+                    ch = m["Chargé de matière"] or "Non renseigné"
+                    if ch not in charges:
+                        charges.append(ch)
+                blocs.append((cle_date, creneau, promos_b, matieres, charges))
+        ensembles = sorted({" / ".join(b[2]) for b in blocs}, key=_gx_cle_nat)
+        ordre = {p: i for i, p in enumerate(ensembles)}
+        for cle_date, creneau, promos_b, matieres, charges in blocs:
+            promos_txt = " / ".join(promos_b)
+            titre_bloc = f"{' / '.join(matieres)} ({promos_txt})"
+            cells.setdefault((cle_date, creneau), []).append({
+                "titre": titre_bloc,
+                "lignes": [("Chargé de matière", " / ".join(charges))],
+                "_promos": promos_txt})
+            couleurs[titre_bloc] = _GX_PALETTE[ordre[promos_txt] % len(_GX_PALETTE)]
+        for lst in cells.values():
+            lst.sort(key=lambda b: (_gx_cle_nat(b["_promos"]), b["titre"].casefold()))
+        titre = "Planning des examens — Grille globale"
+        feuille = "Grille globale"
+
+    libelle = {"tout": "toutes les matières (propres + communes)", "propres": "matières propres uniquement",
+               "communes": "matières communes uniquement"}.get(portee, "")
+    sous = f"{libelle} — Généré le {datetime.now().strftime('%d/%m/%Y %H:%M')}"
+    if not promo_unique:
+        sous = "Promotions : " + ", ".join(sorted(promos_sel, key=_gx_cle_nat)) + " — " + sous
+    return {"titre": titre, "sous_titre": sous, "jours": jours_l, "slots": slots,
+            "cells": cells, "couleurs": couleurs, "feuille": feuille}
+
+
+def _gx_liste_grilles(df, promos_sel, portee="tout", globale=True, par_promo=True):
+    grilles = []
+    if globale and promos_sel:
+        grilles.append(_gx_grille(df, promos_sel, portee))
+    if par_promo:
+        for p in sorted(promos_sel, key=_gx_cle_nat):
+            grilles.append(_gx_grille(df, promos_sel, portee, promo_unique=p))
+    return [g for g in grilles if g["cells"]]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Interface : mêmes options d'affichage que l'ancienne version
+# ─────────────────────────────────────────────────────────────────────────────
+def _gx_ui_grille_examens(is_admin=False, cle="gx"):
+    st.markdown("### 📅 Planning des examens — Grille colorée (horaires en vertical, jours en horizontal)")
+    df_all, source = _gx_charger()
+
+    if is_admin:
+        with st.expander("📤 Mettre à jour la programmation (classeur Excel)", expanded=df_all is None):
+            st.caption("Téléversez le classeur « Programmation_Examens_….xlsx » (feuille « Planning global » ou une feuille par promotion). "
+                       "Pour qu'il survive à tout redémarrage du serveur, ajoutez-le aussi à votre dépôt GitHub.")
+            up = st.file_uploader("Classeur de programmation", type=["xlsx"], key=f"{cle}_upload")
+            if up is not None and st.button("✅ Utiliser ce fichier", key=f"{cle}_upload_ok"):
+                try:
+                    nouveau = _gx_df_depuis_excel(io.BytesIO(up.getvalue()))
+                    if nouveau.empty:
+                        raise ValueError("aucune ligne de programmation trouvée")
+                    st.session_state["_gx_df_session"] = nouveau
+                    st.session_state["_gx_src_session"] = f"fichier téléversé « {up.name} »"
+                    ok_db = _gx_db_ecrire(nouveau, up.name)
+                    st.success("Programmation chargée" + (" et enregistrée en base." if ok_db else
+                               " (session en cours uniquement — ajoutez le fichier au dépôt pour le conserver)."))
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"❌ Fichier illisible : {exc}")
+
+    if df_all is None or df_all.empty:
+        st.info("Aucune programmation d'examens disponible pour le moment.")
+        return
+    df = _gx_lignes_programmees(df_all)
+    if df.empty:
+        st.info("Aucune épreuve programmée (date et créneau manquants).")
+        return
+    st.caption(f"Source : {source} — {len(df)} épreuve(s) programmée(s).")
+
+    promos_prog = _gx_promos(df)
+    gc1, gc2 = st.columns([3, 2])
+    promos_exp = gc1.multiselect("🎓 Promotions à inclure", promos_prog, default=promos_prog,
+                                 key=f"{cle}_promos")
+    options_portee = {
+        "📚 Toutes les matières (propres + communes)": "tout",
+        "📘 Matières propres uniquement": "propres",
+        "🔗 Matières communes uniquement": "communes",
+    }
+    choix_portee = gc2.radio("📚 Matières à afficher", list(options_portee), key=f"{cle}_portee")
+    portee = options_portee[choix_portee]
+    gc3, gc4 = st.columns(2)
+    globale = gc3.checkbox("🌐 Grille globale (toutes les promotions choisies dans un même tableau)",
+                           value=True, key=f"{cle}_globale")
+    par_promo = gc4.checkbox("🎓 Une grille par promotion (une feuille Excel / une page PDF chacune)",
+                             value=True, key=f"{cle}_parpromo")
+    grilles = _gx_liste_grilles(df, promos_exp, portee, globale, par_promo) if promos_exp else []
+    if not grilles:
+        st.warning("Rien à afficher avec ces choix : sélectionne au moins une promotion, une grille "
+                   "(globale ou par promotion) et vérifie le filtre des matières.")
+        return
+    noms = [g_["feuille"] for g_ in grilles]
+    apercu = st.selectbox("👁️ Aperçu de la grille", noms, key=f"{cle}_apercu")
+    st.markdown(_gx_html_table(grilles[noms.index(apercu)]), unsafe_allow_html=True)
+
+    date_fichier = datetime.now().strftime("%d_%m_%Y")
+    dx1, dx2 = st.columns(2)
+    try:
+        xlsx = _gx_excel_bytes(grilles[0], grilles[1:])
+    except Exception as exc:
+        xlsx = None
+        st.error(f"❌ Excel indisponible : {exc}")
+    if xlsx:
+        dx1.download_button("📥 Planning Examens Grille (Excel)", xlsx,
+                            f"Planning_Examens_Grille_{date_fichier}.xlsx",
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True, key=f"{cle}_dl_xlsx")
+    try:
+        pdf = _gx_pdf_bytes(grilles[0], grilles[1:])
+    except Exception:
+        pdf = None
+    if pdf:
+        dx2.download_button("📄 Planning Examens Grille (PDF)", pdf,
+                            f"Planning_Examens_Grille_{date_fichier}.pdf", "application/pdf",
+                            use_container_width=True, key=f"{cle}_dl_pdf")
+    else:
+        dx2.button("📄 PDF indisponible", disabled=True, use_container_width=True, key=f"{cle}_dl_pdf_off")
+
 
 FILE_ETUDIANTS = str(_BASE_DIR / "Liste des étudiants_2026-2027.xlsx")
 FILE_EDT = str(
@@ -1087,7 +1871,7 @@ def _client_persistant_postes_superieurs():
         url = st.secrets.get("SUPABASE_URL", "")
         cle_service = st.secrets.get("SUPABASE_SERVICE_ROLE_KEY", "")
         if url and cle_service and create_client:
-            return create_client(url, cle_service)
+            return _creer_client_sb(url, cle_service)
     except Exception:
         pass
     return globals().get("supabase") or globals().get("supabase_edt")
@@ -6124,7 +6908,7 @@ td{{padding:12px;border:1px solid #e2e8f0;vertical-align:top;font-size:11px;word
     try:
         URL = st.secrets["SUPABASE_URL"]
         KEY = st.secrets["SUPABASE_KEY"]
-        supabase_edt = create_client(URL, KEY)
+        supabase_edt = _creer_client_sb(URL, KEY)
     except Exception as e:
         st.error(f"Erreur connexion Supabase : {e}")
         supabase_edt = None
@@ -14963,6 +15747,9 @@ td,th{{word-wrap:break-word;}}
                     with st.expander("👁️ Aperçu avant envoi"):
                         st.dataframe(df_preview, use_container_width=True, hide_index=True)
     elif portail == "📅 Surveillances Examens":
+        _gx_ui_grille_examens(is_admin, cle="gx_p1")
+        st.divider()
+        st.markdown("### 👤 Planning de surveillance par enseignant")
         FILE_S = str(_BASE_DIR / "surveillances_2027.xlsx")
         if not os.path.exists(FILE_S):
             st.error("❌ Fichier 'surveillances_2027.xlsx' introuvable.")
@@ -20725,19 +21512,46 @@ def normalize(s):
 
 # --- ÉTAPE 2 : CHARGEMENT DEPUIS LA BASE DE DONNÉES (SUPABASE) ---
 def charger_donnees_supabase():
-    try:
-        reponse = supabase.table("edt_data").select("*").execute()
-        if reponse.data:
-            df_temp = pd.DataFrame(reponse.data)
-            df_temp['h_norm'] = df_temp['Horaire'].apply(normalize)
-            df_temp['j_norm'] = df_temp['Jours'].apply(normalize)
-            return df_temp
-        else:
+    """Charge edt_data (2 tentatives) ; si Supabase est injoignable, utilise la dernière copie valide
+    (session ou fichier temporaire) ; sinon affiche un message clair au lieu d'une page blanche."""
+    import tempfile as _tmp
+    _cache_fichier = os.path.join(_tmp.gettempdir(), "edt_data_cache.pkl")
+    derniere_erreur = None
+    for _essai in range(2):
+        try:
+            reponse = supabase.table("edt_data").select("*").execute()
+            if reponse.data:
+                df_temp = pd.DataFrame(reponse.data)
+                df_temp['h_norm'] = df_temp['Horaire'].apply(normalize)
+                df_temp['j_norm'] = df_temp['Jours'].apply(normalize)
+                st.session_state["_edt_data_cache"] = df_temp
+                try:
+                    df_temp.to_pickle(_cache_fichier)
+                except Exception:
+                    pass
+                return df_temp
             colonnes = ['Enseignements', 'Code', 'Enseignants', 'Horaire', 'Jours', 'Lieu', 'Promotion']
             return pd.DataFrame(columns=colonnes)
-    except Exception as e:
-        st.error(f"Erreur lors du chargement Supabase : {e}")
-        return None
+        except Exception as e:
+            derniere_erreur = e
+            time.sleep(1)
+    copie = st.session_state.get("_edt_data_cache")
+    if copie is None:
+        try:
+            copie = pd.read_pickle(_cache_fichier)
+        except Exception:
+            copie = None
+    if copie is not None:
+        st.warning("⚠️ Base de données momentanément injoignable (Supabase). "
+                   "Affichage de la dernière version enregistrée.")
+        return copie
+    st.error("🔌 La base de données Supabase ne répond pas pour le moment. "
+             "Réessayez dans quelques minutes.")
+    if st.button("🔄 Réessayer maintenant", key="btn_retry_supabase"):
+        st.rerun()
+    with st.expander("Détails techniques"):
+        st.code(str(derniere_erreur)[:500])
+    st.stop()
 
 # Initialisation du DataFrame principal
 df = charger_donnees_supabase()
@@ -21323,7 +22137,7 @@ st.set_page_config(
 # --- CONNEXION BASE DE DONNÉES ---
 URL = st.secrets["SUPABASE_URL"]
 KEY = st.secrets["SUPABASE_KEY"]
-supabase = create_client(URL, KEY)
+supabase = _creer_client_sb(URL, KEY)
 
 def hash_pw(password):
     return hashlib.sha256(str.encode(password)).hexdigest()
@@ -24725,6 +25539,9 @@ if df is not None:
         
             st.stop()  # Empêche l'enseignant d'accéder au reste du code
     elif portail == "📅 Surveillances Examens":
+        _gx_ui_grille_examens(is_admin, cle="gx_p2")
+        st.divider()
+        st.markdown("### 👤 Planning de surveillance par enseignant")
         FILE_S = "surveillances_2027.xlsx"
         if os.path.exists(FILE_S):
             df_surv = pd.read_excel(FILE_S)
