@@ -891,7 +891,7 @@ input[type=range]{width:120px} input[type=checkbox]{width:17px;height:17px;accen
 #board{position:relative;flex:1;overflow:auto;padding:0 18px 30px;scrollbar-color:#38bdf8 #0f172a;scrollbar-width:thin}
 .ptitle{font-size:clamp(24px,2vw,42px);font-weight:900;color:#7dd3fc;margin:0;padding:14px 0 10px 2px}
 table.g{--fs:clamp(15px,1.2vw,27px);border-collapse:collapse;width:100%;table-layout:fixed;font-family:Arial,Helvetica,sans-serif;background:#fff}
-table.g.big{--fs:clamp(20px,1.7vw,40px)} .plabel{color:#fde68a;font-size:.7em} #goto{max-width:380px}
+table.g.big{--fs:clamp(20px,1.7vw,40px)} .plabel{color:#fde68a;font-size:.7em} #goto,#dayPick{max-width:380px} #dayWrap[hidden]{display:none}
 table.g.mid{--fs:clamp(14px,1.02vw,23px)} table.g.dense{--fs:clamp(12px,.8vw,19px)}
 table.g thead th{position:sticky;top:0;z-index:3;box-shadow:0 -12px 0 #07111f}
 table.g th{background:#1e3a8a;color:#fff;padding:12px 8px;border:1px solid #1e3a8a;text-align:center;font-size:clamp(17px,1.35vw,30px)}
@@ -915,6 +915,7 @@ table.g td.e{border:1px solid #cbd5e1;background:#f8fafc}
   <label>Affichage <select id="view"></select></label>
   <label>Matières <select id="portee"><option value="tout">Toutes (propres + communes)</option><option value="propres">Propres uniquement</option><option value="communes">Communes uniquement</option></select></label>
   <label>Période <select id="period"><option value="all">Toute la durée (début → fin)</option><option value="week">Par semaine</option><option value="day">Par jour</option></select></label>
+  <label id="dayWrap" hidden>Jour <select id="dayPick"></select></label>
   <label>Aller à <select id="goto"></select></label>
   <label>Vitesse <input id="speed" type="range" min="10" max="150" step="5"><b id="speedv"></b> px/s</label>
   <label>Pause par page <input id="dur" type="range" min="5" max="90" step="5"><b id="durv"></b> s</label>
@@ -961,7 +962,7 @@ function pages(){
     let days=g.days;
     if(hide)days=days.filter(d=>g.slots.some(s=>(g.cells[d[0]+'|'+s]||[]).length));
     if(!days.length)return;
-    if(per==='day'){days.forEach(d=>out.push({g,days:[d],label:d[1]+' '+d[2]}));}
+    if(per==='day'){const one=$('dayPick').value;days.filter(d=>!one||d[0]===one).forEach(d=>out.push({g,days:[d],label:d[1]+' '+d[2]}));}
     else if(per==='week'){
       const grp=new Map();
       days.forEach(d=>{const k=weekKey(d[0]);if(!grp.has(k))grp.set(k,[]);grp.get(k).push(d);});
@@ -975,6 +976,13 @@ function fillGoto(list){
   list.forEach((p,i)=>{const o=document.createElement('option');o.value=i;o.textContent=(i+1)+'. '+p.g.name+' · '+p.label;sel.appendChild(o);});
   sel.value=idx;
 }
+function fillDayPick(){
+  const sel=$('dayPick'), prev=sel.value, ref=((GRIDS.tout||[])[0]||{days:[]}).days;
+  sel.innerHTML='<option value="">Tous les jours (défilement)</option>';
+  ref.forEach(d=>{const o=document.createElement('option');o.value=d[0];o.textContent=d[1]+' '+d[2];sel.appendChild(o);});
+  sel.value=[...sel.options].some(o=>o.value===prev)?prev:'';
+}
+function syncDayWrap(){$('dayWrap').hidden=$('period').value!=='day';}
 function resetScroll(){board.scrollTop=0;pos=0;phase='top';hold=0;elapsed=0;}
 function render(){
   const list=pages();
@@ -1023,7 +1031,8 @@ function tick(){const n=new Date();$('clock').textContent=n.toLocaleTimeString('
 $('portee').value=portee; $('dur').value=dur; $('durv').textContent=dur; $('speed').value=speed; $('speedv').textContent=speed; $('period').value=OPTS.period||'all'; $('withGlobal').checked=OPTS.withGlobal; $('hideEmpty').checked=OPTS.hideEmpty;
 $('view').addEventListener('change',()=>{mode=$('view').value;idx=0;render();});
 $('portee').addEventListener('change',()=>{portee=$('portee').value;idx=0;render();});
-$('period').addEventListener('change',()=>{idx=0;render();});
+$('period').addEventListener('change',()=>{syncDayWrap();idx=0;render();});
+$('dayPick').addEventListener('change',()=>{idx=0;render();});
 $('goto').addEventListener('change',()=>{idx=Number($('goto').value);render();});
 $('dur').addEventListener('input',()=>{dur=Number($('dur').value);$('durv').textContent=dur;});
 $('speed').addEventListener('input',()=>{speed=Number($('speed').value);$('speedv').textContent=speed;});
@@ -1041,7 +1050,7 @@ function renderNews(i){
   if(it.attachment_data&&String(it.attachment_mime||'').startsWith('image/')){img.src=it.attachment_data;img.hidden=false;}
 }
 let ni=0; renderNews(ni); if(NEWS.length>1)setInterval(()=>{ni=(ni+1)%NEWS.length;renderNews(ni);},14000);
-fillViews(); setInterval(tick,1000); tick(); render(); requestAnimationFrame(frame);
+fillViews(); fillDayPick(); syncDayWrap(); setInterval(tick,1000); tick(); render(); requestAnimationFrame(frame);
 </script></body></html>"""
 
 
