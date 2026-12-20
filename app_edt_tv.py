@@ -989,6 +989,68 @@ def _sv_grille(df: pd.DataFrame, promos_sel: list[str], portee: str = "tout", pr
             "cells": cells_js}
 
 
+def _sv_semaine(k: str) -> str:
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", k)
+    if not m:
+        return k
+    d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return (d - timedelta(days=(d.weekday() + 1) % 7)).isoformat()
+
+
+def _sv_cles_pages(g: dict) -> set:
+    """Listes de jours que l'affichage peut montrer (tout / semaine / jour, avec ou sans jours vides)."""
+    full = [d[0] for d in g["days"]]
+    non_vides = [d[0] for d in g["days"] if any(g["cells"].get(f"{d[0]}|{s}") for s in g["slots"])]
+    out = set()
+    for days in (full, non_vides):
+        if not days:
+            continue
+        out.add(tuple(days))
+        out.update((d,) for d in days)
+        sem: dict = {}
+        for d in days:
+            sem.setdefault(_sv_semaine(d), []).append(d)
+        out.update(tuple(v) for v in sem.values())
+    return out
+
+
+def _sv_qr_texte(g: dict, cles: tuple, limite: int = 700) -> str:
+    jours = {d[0]: d for d in g["days"]}
+    lignes = []
+    for k in cles:
+        d = jours.get(k)
+        if not d:
+            continue
+        for sl in g["slots"]:
+            for b in g["cells"].get(f"{k}|{sl}", []):
+                lieu = next((v for lab, v in b["l"] if lab in ("Lieu", "Lieux")), "")
+                lignes.append(f"{d[2][:5]} {sl} {b['t']} {lieu}".strip())
+    if not lignes:
+        return ""
+    txt = g["title"] + "\n"
+    for i, l in enumerate(lignes):
+        if len(txt) + len(l) + 1 > limite:
+            txt += "... (suite : plateforme)"
+            break
+        txt += l + "\n"
+    return txt.strip()
+
+
+@st.cache_data(show_spinner="Génération des QR codes par page…")
+def _sv_qr_pages(grilles_json: str) -> dict:
+    """{nom de grille: {'jour1,jour2': data-URI PNG}} — QR en texte brut, lisible sans internet."""
+    res: dict = {}
+    for g in json.loads(grilles_json):
+        qrs = {}
+        for cles in _sv_cles_pages(g):
+            txt = _sv_qr_texte(g, cles)
+            png = _qr_png_texte(txt) if txt else None
+            if png:
+                qrs[",".join(cles)] = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        res[g["name"]] = qrs
+    return res
+
+
 def _sv_toutes_grilles(df: pd.DataFrame, promos: list[str]) -> dict:
     """Grilles pour les trois filtres de matières : {'tout': [...], 'propres': [...], 'communes': [...]}."""
     res = {}
@@ -1025,7 +1087,7 @@ input[type=range]{width:120px} input[type=checkbox]{width:17px;height:17px;accen
 table.g{--fs:clamp(15px,1.2vw,27px);border-collapse:collapse;width:100%;table-layout:fixed;font-family:Arial,Helvetica,sans-serif;background:#fff}
 table.g.big{--fs:clamp(20px,1.7vw,40px)} .plabel{color:#fde68a;font-size:.7em} #goto,#dayPick{max-width:380px} #dayWrap[hidden]{display:none}
 body.kiosk .tools,body.kiosk .progress{display:none}
-.qrbox{display:flex;flex-direction:row;align-items:flex-start;gap:10px;margin-left:auto;margin-right:18px;background:#fff;color:#0f172a;padding:6px;border-radius:8px;font-size:12px;font-weight:800;text-align:center} .qrbox[hidden]{display:none} .qrbox img{width:clamp(80px,7vw,130px);height:auto;display:block} .qrbox figure{margin:0;text-align:center} .qrbox figcaption{font-size:clamp(11px,.9vw,16px);font-weight:800;margin-top:2px}
+.qrbox{display:flex;flex-direction:row;align-items:flex-start;gap:10px;margin-left:auto;margin-right:18px;background:#fff;color:#0f172a;padding:6px;border-radius:8px;font-size:12px;font-weight:800;text-align:center} .qrbox[hidden]{display:none} .qrbox img{width:clamp(80px,7vw,130px);height:auto;display:block} .qrbox figure{margin:0;text-align:center} .qrbox figure[hidden]{display:none} #pageQr img{width:clamp(130px,11vw,220px)} .qrbox figcaption{font-size:clamp(11px,.9vw,16px);font-weight:800;margin-top:2px}
 table.g.mid{--fs:clamp(14px,1.02vw,23px)} table.g.dense{--fs:clamp(12px,.8vw,19px)}
 table.g thead th{position:sticky;top:0;z-index:3;box-shadow:0 -12px 0 #07111f}
 table.g th{background:#1e3a8a;color:#fff;padding:12px 8px;border:1px solid #1e3a8a;text-align:center;font-size:clamp(17px,1.35vw,30px)}
@@ -1139,6 +1201,11 @@ function render(){
   });
   h+='</tbody></table>';
   board.innerHTML=h; resetScroll(); fillGoto(list);
+  const pq=(g.qr||{})[days.map(d=>d[0]).join(',')];
+  let fig=$('pageQr');
+  if(!fig){fig=document.createElement('figure');fig.id='pageQr';fig.innerHTML='<img alt="QR hors connexion"><figcaption></figcaption>';$('qrbox').appendChild(fig);}
+  if(pq){fig.querySelector('img').src=pq;fig.querySelector('figcaption').textContent='📴 Sans internet : ce planning';fig.hidden=false;}else{fig.hidden=true;}
+  $('qrbox').hidden=!(pq||(OPTS.qr&&OPTS.qr.length));
   $('subtitle').textContent=g.name+' · '+p.label;
   statusEl.textContent=(idx+1)+' / '+list.length+' · '+p.label;
 }
@@ -1262,6 +1329,23 @@ def _sv_rechercher(df: pd.DataFrame, requete: str, jour_cle: str = "", lieu: str
     return res
 
 
+def _sv_rechercher_charge(df: pd.DataFrame, requete: str, jour_cle: str = "", lieu: str = "") -> pd.DataFrame:
+    """Lignes dont le chargé de matière correspond au nom saisi (mots dans n'importe quel ordre)."""
+    mots = [m for m in re.split(r"\s+", _sans_accents(requete).strip()) if m]
+    if not mots:
+        return df.iloc[0:0]
+    noms = df["Chargé de matière"].map(_sans_accents)
+    ok = df["Chargé de matière"] != ""
+    for m in mots:
+        ok &= noms.str.contains(re.escape(m), regex=True)
+    res = df[ok]
+    if jour_cle:
+        res = res[res["_cle"] == jour_cle]
+    if lieu:
+        res = res[res["Lieu"] == lieu]
+    return res
+
+
 def _sv_publier_donnees(data: bytes) -> None:
     """Copie le fichier courant pour que la page QR (sur téléphone) puisse l'utiliser."""
     try:
@@ -1311,27 +1395,41 @@ button{width:100%;margin-top:10px;padding:14px;font-size:18px;font-weight:800;bo
 <script>
 const D=__DATA__;
 const P=__PROFS__;
+const C=__CHARGE__;
 __SHA__
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function nrm(s){return String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();}
 const out=document.getElementById('out'),out2=document.getElementById('out2');
+function decNom(hex,m){
+  if(!hex)return '';const n=hex.length/2,o=new Uint8Array(n);let ks='';
+  for(let i=0;i<n;i++){if(i%32===0)ks=sha256(m+':k:'+(i/32));o[i]=parseInt(hex.substr(2*i,2),16)^parseInt(ks.substr((i%32)*2,2),16);}
+  return new TextDecoder().decode(o);
+}
 function show(mat){
-  const key=sha256(String(mat).toLowerCase().replace(/[^a-z0-9]/g,''));
+  const nm=String(mat).toLowerCase().replace(/[^a-z0-9]/g,'');
+  const key=sha256(nm);
   const s=D.s[key];
   if(!s){out.innerHTML='<div class="card">Matricule introuvable.</div>';return false;}
   const p=D.p[s[0]];
-  out.innerHTML='<div class="me">🎓 '+esc(p.n)+(s[1]?' · '+esc(s[1]):'')+(s[2]?'<br>📍 Votre salle : '+esc(s[2]):'')+'</div>'+
+  const nom=decNom(s[3],nm);
+  out.innerHTML='<div class="me">'+(nom?'👤 <b>'+esc(nom)+'</b><br>':'')+'🎓 '+esc(p.n)+(s[1]?' · '+esc(s[1]):'')+(s[2]?'<br>📍 Votre salle : '+esc(s[2]):'')+'</div>'+
     p.e.map(r=>'<div class="card"><b>📅 '+esc(r[0])+' '+esc(r[1])+' — 🕒 '+esc(r[2])+'</b>📘 '+esc(r[3])+'<br><b>📍 '+esc(s[2]||r[4]||'Lieu non affecté')+'</b></div>').join('');
   try{localStorage.setItem('exam_mat',mat);}catch(e){}
   return true;
 }
 function showProf(q){
   const toks=nrm(q).split(/\s+/).filter(Boolean);
-  const rows=toks.length?P.filter(r=>{const n=nrm(r[0]);return toks.every(t=>n.includes(t));}):[];
-  if(!rows.length){out2.innerHTML='<div class="card">Aucune surveillance trouvée.</div>';return;}
+  const hit=n=>toks.length&&toks.every(t=>nrm(n).includes(t));
+  const rows=P.filter(r=>hit(r[0])), rc=C.filter(r=>hit(r[0]));
+  if(!rows.length&&!rc.length){out2.innerHTML='<div class="card">Aucune information trouvée.</div>';return;}
+  let h='';
   const by={};rows.forEach(r=>{(by[r[0]]=by[r[0]]||[]).push(r);});
-  out2.innerHTML=Object.keys(by).sort().map(n=>'<div class="me">👤 '+esc(n)+' — '+by[n].length+' surveillance(s)</div>'+by[n].map(r=>
+  h+=Object.keys(by).sort().map(n=>'<div class="me">👤 '+esc(n)+' — '+by[n].length+' surveillance(s)</div>'+by[n].map(r=>
     '<div class="card"><b>📅 '+esc(r[1])+' '+esc(r[2])+' — 🕒 '+esc(r[3])+'</b>📘 '+esc(r[4])+' · 🎓 '+esc(r[5])+'<br><b>📍 '+esc(r[6]||'Lieu non renseigné')+'</b>'+(r[7]?'🛡️ '+esc(r[7])+'<br>':'')+(r[8]?'<span class="small">Chargé de matière : '+esc(r[8])+'</span>':'')+'</div>').join('')).join('');
+  const bc={};rc.forEach(r=>{(bc[r[0]]=bc[r[0]]||[]).push(r);});
+  h+=Object.keys(bc).sort().map(n=>'<div class="me">👨‍🏫 '+esc(n)+' — chargé(e) de '+bc[n].length+' matière(s)</div>'+bc[n].map(r=>
+    '<div class="card"><b>📅 '+esc(r[1])+' '+esc(r[2])+' — 🕒 '+esc(r[3])+'</b>📘 '+esc(r[4])+' · 🎓 '+esc(r[5])+'<br><b>📍 '+esc(r[6]||'Lieu non renseigné')+'</b><span class="small">'+esc(r[7])+' surveillant(s)</span></div>').join('')).join('');
+  out2.innerHTML=h;
   try{localStorage.setItem('exam_nom',q);}catch(e){}
 }
 function tab(n){['1','2'].forEach(i=>{document.getElementById('s'+i).classList.toggle('on',i==n);document.getElementById('t'+i).classList.toggle('on',i==n);});}
@@ -1420,6 +1518,23 @@ def _qr_png_texte(texte: str):
     return buf.getvalue()
 
 
+def _ens_payload(nom: str, df: pd.DataFrame) -> str:
+    """Texte brut (lisible sans connexion) : surveillances + matières dont l'enseignant est chargé."""
+    lignes = ["MES EXAMENS (ENSEIGNANT)", nom]
+    for _, r in df[df["Surveillant"] == nom].iterrows():
+        role = r["Rôle"].split("-")[0].strip()
+        lignes.append(f"SURV {r['Date'][:5]} {r['Jour'][:3]} {r['Créneau horaire']} | {r['Matière']} {r['Promotion']} | {r['Lieu']} {role}".strip())
+    dc = df[df["Chargé de matière"] == nom].drop_duplicates(["_cle", "Créneau horaire", "Matière", "Promotion"])
+    for _, r in dc.iterrows():
+        lignes.append(f"CHARGE {r['Date'][:5]} {r['Jour'][:3]} {r['Créneau horaire']} | {r['Matière']} {r['Promotion']}")
+    txt = ""
+    for l in lignes:
+        if len(txt) + len(l) + 1 > 1700:
+            break
+        txt += l + "\n"
+    return txt.strip()
+
+
 def _et_exports_hors_ligne(liste, df_plat: pd.DataFrame, titre: str, avec_qr: bool = True):
     """(html hors ligne étudiants + enseignants, zip de QR personnels).
     Étudiants : clés = empreintes SHA-256 des matricules (aucun nom). Enseignants : planning de surveillance."""
@@ -1439,17 +1554,32 @@ def _et_exports_hors_ligne(liste, df_plat: pd.DataFrame, titre: str, avec_qr: bo
                 idx[cle_p] = len(promos)
                 promos[len(promos)] = {"n": cle_p, "e": [[r["Jour"], r["Date"], r["Créneau horaire"], r["Matière"], " / ".join(r["Lieux"])] for _, r in ex.iterrows()]}
             grp = " ".join(x for x in (e["Groupe"], e["Sous-groupe"]) if x)
-            etu[hashlib.sha256(e["_mat"].encode()).hexdigest()] = [idx[cle_p], grp, e["Lieu"]]
+            nom_etu = (str(e["Nom"]) + " " + str(e["Prénom"])).strip().encode("utf-8")
+            masque = b"".join(hashlib.sha256(f"{e['_mat']}:k:{i}".encode()).digest() for i in range(len(nom_etu) // 32 + 1))
+            nom_hex = bytes(a ^ b for a, b in zip(nom_etu, masque)).hex()
+            etu[hashlib.sha256(e["_mat"].encode()).hexdigest()] = [idx[cle_p], grp, e["Lieu"], nom_hex]
             if avec_qr and not ex.empty:
                 png = _qr_png_texte(_et_payload((e["Nom"] + " " + e["Prénom"]).strip() or e["Matricule"], e["Matricule"], cle_p, grp, ex, e["Lieu"]))
                 if png:
                     z.writestr(f"{re.sub(r'[^A-Za-z0-9]+', '_', cle_p)}/{e['Matricule']}.png", png)
+    if avec_qr:
+        noms_ens = sorted({x for x in df_plat["Surveillant"] if x} | {x for x in df_plat["Chargé de matière"] if x}, key=str.casefold)
+        with zipfile.ZipFile(zbuf, "a", zipfile.ZIP_DEFLATED) as z2:
+            for nom in noms_ens:
+                png = _qr_png_texte(_ens_payload(nom, df_plat))
+                if png:
+                    z2.writestr(f"enseignants/{re.sub(r'[^A-Za-z0-9]+', '_', nom)}.png", png)
     profs = [[r["Surveillant"], r["Jour"], r["Date"], r["Créneau horaire"], r["Matière"], r["Promotion"], r["Lieu"],
               " · ".join(x for x in (r["Rôle"].split("-")[0].strip(), r["Statut surveillant"]) if x), r["Chargé de matière"]]
              for _, r in df_plat.iterrows()]
+    charges = []
+    dcg = df_plat[df_plat["Chargé de matière"] != ""]
+    for (c, _k, cr, mat, pr), gg in dcg.groupby(["Chargé de matière", "_cle", "Créneau horaire", "Matière", "Promotion"], sort=True):
+        charges.append([c, gg["Jour"].iloc[0], gg["Date"].iloc[0], cr, mat, pr,
+                        " / ".join(sorted({x for x in gg["Lieu"] if x}, key=_sv_cle_nat)), int(gg["Surveillant"].nunique())])
     sj = lambda o: json.dumps(o, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     html = (ET_HTML.replace("__TITRE__", htmlmod.escape(titre)).replace("__SHA__", ET_SHA_JS)
-            .replace("__PROFS__", sj(profs)).replace("__DATA__", sj({"p": [promos[i] for i in range(len(promos))], "s": etu})))
+            .replace("__PROFS__", sj(profs)).replace("__CHARGE__", sj(charges)).replace("__DATA__", sj({"p": [promos[i] for i in range(len(promos))], "s": etu})))
     return html, zbuf.getvalue()
 
 
@@ -1587,7 +1717,8 @@ def _ui_etudiant(df: pd.DataFrame) -> None:
             return
         e = trouve.iloc[0]
         promo = e["Promotion"]
-        st.success(f"👤 {(e['Nom'] + ' ' + e['Prénom']).strip() or e['Matricule']} · 🎓 {promo}"
+        st.markdown(f"### 👤 {(e['Nom'] + ' ' + e['Prénom']).strip() or e['Matricule']}")
+        st.success(f"Matricule {e['Matricule']} · 🎓 {promo}"
                    + (f" · Groupe {e['Groupe']}" if e["Groupe"] else "") + (f" · {e['Sous-groupe']}" if e["Sous-groupe"] else ""))
         lieu_perso = e["Lieu"]
     else:
@@ -1660,8 +1791,9 @@ def _ui_surveillant(df: pd.DataFrame) -> None:
         st.info("Saisissez votre nom ou votre matricule.")
         return
     res = _sv_rechercher(df, q, jour_cle, lieu)
-    if res.empty:
-        st.warning("Aucune surveillance trouvée. Vérifiez l'orthographe, ou retirez le jour / le lieu.")
+    res_c = _sv_rechercher_charge(df, q, jour_cle, lieu)
+    if res.empty and res_c.empty:
+        st.warning("Aucune information trouvée. Vérifiez l'orthographe, ou retirez le jour / le lieu.")
         return
     for nom, g in res.groupby("Surveillant", sort=True):
         st.subheader(f"👤 {nom}")
@@ -1680,6 +1812,17 @@ def _ui_surveillant(df: pd.DataFrame) -> None:
                     st.write(f"🛡️ Rôle : {role}")
                 if len(collegues):
                     st.caption("Avec : " + " ; ".join(f"{c['Surveillant']} ({c['Rôle'].split('-')[0].strip()})" for _, c in collegues.iterrows()))
+    for nom_c, g in res_c.groupby("Chargé de matière", sort=True):
+        ex_c = g.groupby(["_cle", "_h", "Créneau horaire", "Matière", "Promotion"], sort=True)
+        st.subheader(f"👨‍🏫 {nom_c}")
+        st.caption(f"Chargé(e) de {len(ex_c)} matière(s)")
+        for (_k, _h, cr, mat, promo_c), gg in ex_c:
+            lieux_c = " / ".join(sorted({x for x in gg["Lieu"] if x}, key=_sv_cle_nat)) or "Lieu non renseigné"
+            with st.container(border=True):
+                st.markdown(f"**📅 {gg['Jour'].iloc[0]} {gg['Date'].iloc[0]} — 🕒 {cr}**")
+                st.markdown(f"**📍 {lieux_c}**")
+                st.write(f"📘 {mat} · 🎓 {promo_c}")
+                st.caption(f"{gg['Surveillant'].nunique()} surveillant(s) : " + " ; ".join(sorted(set(gg['Surveillant']))))
 
 
 def _afficher_planning_surveillance() -> None:
@@ -1728,6 +1871,7 @@ def _afficher_planning_surveillance() -> None:
     with c3:
         avec_globale = st.checkbox("🌐 Inclure la grille globale dans le défilement", value=False, key="sv_globale")
         masquer_vides = st.checkbox("Masquer les jours et horaires vides", value=False, key="sv_vides")
+        qr_page = st.checkbox("📴 QR code hors connexion par page (planning lisible sans internet)", value=True, key="sv_qr_page")
     c4, c5 = st.columns(2)
     with c4:
         choix_periode = st.selectbox("🗓 Période affichée", ["Toute la durée (début → fin)", "Par semaine", "Par jour"], key="sv_periode")
@@ -1739,6 +1883,10 @@ def _afficher_planning_surveillance() -> None:
         st.info("Sélectionnez au moins une promotion.")
         return
     grilles = _sv_toutes_grilles(df_sv, promos_sel)
+    if qr_page and grilles.get("tout"):
+        qrs = _sv_qr_pages(json.dumps(grilles["tout"], ensure_ascii=False))
+        for g in grilles["tout"]:
+            g["qr"] = qrs.get(g["name"], {})
     if not grilles.get(portee):
         st.warning("Aucune épreuve ne correspond à ces choix.")
         return
@@ -1767,8 +1915,8 @@ def _afficher_planning_surveillance() -> None:
         if exp:
             st.success(f"Page hors connexion prête ({exp[2]} étudiants).")
             st.download_button("📥 Page HTML hors connexion (étudiants + enseignants)", data=exp[0].encode("utf-8"), file_name="Mes_examens_hors_ligne.html", mime="text/html")
-            if exp[2]:
-                st.download_button("📥 QR codes personnels des étudiants (ZIP)", data=exp[1], file_name="QR_etudiants.zip", mime="application/zip")
+            if True:
+                st.download_button("📥 QR codes personnels étudiants + enseignants (ZIP)", data=exp[1], file_name="QR_etudiants.zip", mime="application/zip")
         url_app = st.text_input("Adresse publique de l'application", key="sv_url_app", placeholder="https://mon-application.streamlit.app")
         url_hl_perso = st.text_input("Adresse de la page hors connexion (facultatif : sinon la page intégrée à l'application)", key="sv_url_hl",
                                      placeholder="https://monsite.github.io/mes_examens_hors_ligne.html")
@@ -1776,9 +1924,9 @@ def _afficher_planning_surveillance() -> None:
             base = url_app.strip().rstrip("/")
             liens = [("En ligne", base + "/?mode=recherche")]
             if url_hl_perso.strip():
-                liens.append(("Hors connexion", url_hl_perso.strip()))
+                liens.append(("Page à enregistrer", url_hl_perso.strip()))
             else:
-                liens.append(("Hors connexion", base + "/?mode=hors_ligne"))
+                liens.append(("Page à enregistrer", base + "/?mode=hors_ligne"))
             cols_qr = st.columns(len(liens))
             for k, (col, (lab, lien)) in enumerate(zip(cols_qr, liens)):
                 png = _qr_png(lien)
