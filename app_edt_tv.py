@@ -1025,7 +1025,7 @@ input[type=range]{width:120px} input[type=checkbox]{width:17px;height:17px;accen
 table.g{--fs:clamp(15px,1.2vw,27px);border-collapse:collapse;width:100%;table-layout:fixed;font-family:Arial,Helvetica,sans-serif;background:#fff}
 table.g.big{--fs:clamp(20px,1.7vw,40px)} .plabel{color:#fde68a;font-size:.7em} #goto,#dayPick{max-width:380px} #dayWrap[hidden]{display:none}
 body.kiosk .tools,body.kiosk .progress{display:none}
-.qrbox{display:flex;flex-direction:column;align-items:center;gap:3px;margin-left:auto;margin-right:18px;background:#fff;color:#0f172a;padding:6px;border-radius:8px;font-size:12px;font-weight:800;text-align:center} .qrbox[hidden]{display:none} .qrbox img{width:clamp(80px,7vw,130px);height:auto}
+.qrbox{display:flex;flex-direction:row;align-items:flex-start;gap:10px;margin-left:auto;margin-right:18px;background:#fff;color:#0f172a;padding:6px;border-radius:8px;font-size:12px;font-weight:800;text-align:center} .qrbox[hidden]{display:none} .qrbox img{width:clamp(80px,7vw,130px);height:auto;display:block} .qrbox figure{margin:0;text-align:center} .qrbox figcaption{font-size:clamp(11px,.9vw,16px);font-weight:800;margin-top:2px}
 table.g.mid{--fs:clamp(14px,1.02vw,23px)} table.g.dense{--fs:clamp(12px,.8vw,19px)}
 table.g thead th{position:sticky;top:0;z-index:3;box-shadow:0 -12px 0 #07111f}
 table.g th{background:#1e3a8a;color:#fff;padding:12px 8px;border:1px solid #1e3a8a;text-align:center;font-size:clamp(17px,1.35vw,30px)}
@@ -1040,7 +1040,7 @@ table.g td.e{border:1px solid #cbd5e1;background:#f8fafc}
 @media(max-width:800px){.top{flex-direction:column;align-items:flex-start} table.g{table-layout:auto;min-width:900px}}
 </style></head>
 <body>
-<header class="top"><div class="brand"><h1>__TITLE__</h1><p id="subtitle">__SUBTITLE__</p></div><div class="qrbox" id="qrbox" hidden><img id="qrImg" alt="QR code"><span>Scannez : mes examens</span></div><div class="clock"><span id="clock">--:--:--</span><small id="date"></small></div></header>
+<header class="top"><div class="brand"><h1>__TITLE__</h1><p id="subtitle">__SUBTITLE__</p></div><div class="qrbox" id="qrbox" hidden></div><div class="clock"><span id="clock">--:--:--</span><small id="date"></small></div></header>
 <div class="tools">
   <button id="prevBtn" type="button" title="Promotion précédente">◀</button>
   <button id="pauseBtn" type="button">⏸ Pause</button>
@@ -1190,15 +1190,15 @@ function peekTools(){if(!document.fullscreenElement)return;setKiosk(false);clear
 document.addEventListener('fullscreenchange',()=>{clearTimeout(kioskTimer);setKiosk(!!document.fullscreenElement);});
 document.addEventListener('mousemove',peekTools);document.addEventListener('touchstart',peekTools);
 document.addEventListener('keydown',e=>{if(e.key==='h'||e.key==='H')setKiosk(!document.body.classList.contains('kiosk'));});
-if(OPTS.qr){$('qrImg').src=OPTS.qr;$('qrbox').hidden=false;}
+if(OPTS.qr&&OPTS.qr.length){$('qrbox').innerHTML=OPTS.qr.map(q=>'<figure><img src="'+q[1]+'" alt="QR"><figcaption>'+esc(q[0])+'</figcaption></figure>').join('');$('qrbox').hidden=false;}
 fillViews(); fillDayPick(); syncDayWrap(); setInterval(tick,1000); tick(); render(); requestAnimationFrame(frame);
 </script></body></html>"""
 
 
-def _page_html_surveillance(grilles: dict, title: str, subtitle: str, *, duree: int = 15, portee: str = "tout", periode: str = "all", vitesse: int = 30, qr: str = "",
+def _page_html_surveillance(grilles: dict, title: str, subtitle: str, *, duree: int = 15, portee: str = "tout", periode: str = "all", vitesse: int = 30, qr: list | None = None,
                             avec_globale: bool = False, masquer_vides: bool = False,
                             publications: list[dict] | None = None) -> str:
-    opts = {"dur": int(duree), "portee": portee, "period": periode, "speed": int(vitesse), "qr": qr, "withGlobal": bool(avec_globale), "hideEmpty": bool(masquer_vides)}
+    opts = {"dur": int(duree), "portee": portee, "period": periode, "speed": int(vitesse), "qr": [list(x) for x in (qr or [])], "withGlobal": bool(avec_globale), "hideEmpty": bool(masquer_vides)}
     return (SV_HTML
             .replace("__TITLE__", htmlmod.escape(title))
             .replace("__SUBTITLE__", htmlmod.escape(subtitle))
@@ -1295,20 +1295,26 @@ ET_ALIAS = {
 ET_HTML = r"""<!doctype html>
 <html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Mes examens</title>
 <style>
-body{margin:0;font-family:Arial,Helvetica,sans-serif;background:#0f172a;color:#f8fafc;padding:16px;max-width:640px;margin:auto}
+body{margin:0;font-family:Arial,Helvetica,sans-serif;background:#0f172a;color:#f8fafc;padding:16px;max-width:680px;margin:auto}
 h1{font-size:22px} input{width:100%;padding:14px;font-size:18px;border-radius:10px;border:1px solid #93c5fd;box-sizing:border-box}
 button{width:100%;margin-top:10px;padding:14px;font-size:18px;font-weight:800;border:none;border-radius:10px;background:#0ea5e9;color:#001a2a}
+.tabs{display:flex;gap:8px}.tabs button{margin:0;background:#334155;color:#fff;font-size:16px}.tabs button.on{background:#0ea5e9;color:#001a2a}
 .card{background:#1e3a8a;border-radius:12px;padding:12px 14px;margin:10px 0;border-left:6px solid #38bdf8}
 .card b{display:block;font-size:18px}.me{background:#14532d;border-radius:12px;padding:12px 14px;margin:12px 0}.small{color:#cbd5e1;font-size:13px}
+.sec{display:none}.sec.on{display:block}#save{background:#334155;color:#fff;font-size:14px}
 </style></head><body>
 <h1>🔎 Mes examens</h1><p class="small">Fonctionne sans connexion une fois cette page enregistrée. __TITRE__</p>
-<input id="m" inputmode="numeric" placeholder="Votre matricule" autocomplete="off"><button id="go">Voir mes examens</button>
-<div id="out"></div>
+<div class="tabs"><button id="t1" class="on">🎓 Étudiant</button><button id="t2">🧑‍🏫 Enseignant</button></div>
+<div class="sec on" id="s1"><input id="m" inputmode="numeric" placeholder="Votre matricule" autocomplete="off"><button id="go">Voir mes examens</button><div id="out"></div></div>
+<div class="sec" id="s2"><input id="q" placeholder="Votre nom (ex. BENSENADA)" autocomplete="off"><button id="go2">Voir mes surveillances</button><div id="out2"></div></div>
+<button id="save">💾 Enregistrer cette page sur le téléphone (usage hors connexion)</button>
 <script>
 const D=__DATA__;
+const P=__PROFS__;
 __SHA__
-const out=document.getElementById('out');
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function nrm(s){return String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();}
+const out=document.getElementById('out'),out2=document.getElementById('out2');
 function show(mat){
   const key=sha256(String(mat).toLowerCase().replace(/[^a-z0-9]/g,''));
   const s=D.s[key];
@@ -1319,9 +1325,23 @@ function show(mat){
   try{localStorage.setItem('exam_mat',mat);}catch(e){}
   return true;
 }
+function showProf(q){
+  const toks=nrm(q).split(/\s+/).filter(Boolean);
+  const rows=toks.length?P.filter(r=>{const n=nrm(r[0]);return toks.every(t=>n.includes(t));}):[];
+  if(!rows.length){out2.innerHTML='<div class="card">Aucune surveillance trouvée.</div>';return;}
+  const by={};rows.forEach(r=>{(by[r[0]]=by[r[0]]||[]).push(r);});
+  out2.innerHTML=Object.keys(by).sort().map(n=>'<div class="me">👤 '+esc(n)+' — '+by[n].length+' surveillance(s)</div>'+by[n].map(r=>
+    '<div class="card"><b>📅 '+esc(r[1])+' '+esc(r[2])+' — 🕒 '+esc(r[3])+'</b>📘 '+esc(r[4])+' · 🎓 '+esc(r[5])+'<br><b>📍 '+esc(r[6]||'Lieu non renseigné')+'</b>'+(r[7]?'🛡️ '+esc(r[7])+'<br>':'')+(r[8]?'<span class="small">Chargé de matière : '+esc(r[8])+'</span>':'')+'</div>').join('')).join('');
+  try{localStorage.setItem('exam_nom',q);}catch(e){}
+}
+function tab(n){['1','2'].forEach(i=>{document.getElementById('s'+i).classList.toggle('on',i==n);document.getElementById('t'+i).classList.toggle('on',i==n);});}
+document.getElementById('t1').onclick=()=>tab(1);document.getElementById('t2').onclick=()=>tab(2);
 document.getElementById('go').onclick=()=>{const v=document.getElementById('m').value.trim();if(v)show(v);};
+document.getElementById('go2').onclick=()=>{const v=document.getElementById('q').value.trim();if(v)showProf(v);};
 document.getElementById('m').addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('go').click();});
-try{const m=localStorage.getItem('exam_mat');if(m){document.getElementById('m').value=m;show(m);}}catch(e){}
+document.getElementById('q').addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('go2').click();});
+document.getElementById('save').onclick=()=>{const b=new Blob(['<!doctype html>'+document.documentElement.outerHTML],{type:'text/html'});const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='mes_examens.html';document.body.appendChild(a);a.click();a.remove();};
+try{const m=localStorage.getItem('exam_mat');if(m){document.getElementById('m').value=m;show(m);}const n=localStorage.getItem('exam_nom');if(n){document.getElementById('q').value=n;}}catch(e){}
 </script></body></html>"""
 
 
@@ -1400,8 +1420,9 @@ def _qr_png_texte(texte: str):
     return buf.getvalue()
 
 
-def _et_exports_hors_ligne(liste: pd.DataFrame, df_plat: pd.DataFrame, titre: str):
-    """(html hors ligne, zip de QR personnels). Le HTML ne contient aucun nom : clés = empreintes SHA-256 des matricules."""
+def _et_exports_hors_ligne(liste, df_plat: pd.DataFrame, titre: str):
+    """(html hors ligne étudiants + enseignants, zip de QR personnels).
+    Étudiants : clés = empreintes SHA-256 des matricules (aucun nom). Enseignants : planning de surveillance."""
     import hashlib, zipfile
     promos: dict = {}
     idx: dict = {}
@@ -1409,7 +1430,7 @@ def _et_exports_hors_ligne(liste: pd.DataFrame, df_plat: pd.DataFrame, titre: st
     zbuf = io.BytesIO()
     cache: dict = {}
     with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
-        for _, e in liste.iterrows():
+        for _, e in (liste.iterrows() if liste is not None else []):
             cle_p = e["Promotion"]
             if cle_p not in cache:
                 cache[cle_p] = _et_examens(df_plat, _et_promo_planning(df_plat, cle_p) or cle_p)
@@ -1423,9 +1444,49 @@ def _et_exports_hors_ligne(liste: pd.DataFrame, df_plat: pd.DataFrame, titre: st
                 png = _qr_png_texte(_et_payload((e["Nom"] + " " + e["Prénom"]).strip() or e["Matricule"], e["Matricule"], cle_p, grp, ex, e["Lieu"]))
                 if png:
                     z.writestr(f"{re.sub(r'[^A-Za-z0-9]+', '_', cle_p)}/{e['Matricule']}.png", png)
-    data = json.dumps({"p": [promos[i] for i in range(len(promos))], "s": etu}, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
-    html = ET_HTML.replace("__TITRE__", htmlmod.escape(titre)).replace("__SHA__", ET_SHA_JS).replace("__DATA__", data)
+    profs = [[r["Surveillant"], r["Jour"], r["Date"], r["Créneau horaire"], r["Matière"], r["Promotion"], r["Lieu"],
+              " · ".join(x for x in (r["Rôle"].split("-")[0].strip(), r["Statut surveillant"]) if x), r["Chargé de matière"]]
+             for _, r in df_plat.iterrows()]
+    sj = lambda o: json.dumps(o, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    html = (ET_HTML.replace("__TITRE__", htmlmod.escape(titre)).replace("__SHA__", ET_SHA_JS)
+            .replace("__PROFS__", sj(profs)).replace("__DATA__", sj({"p": [promos[i] for i in range(len(promos))], "s": etu})))
     return html, zbuf.getvalue()
+
+
+STATIC_DIR = APP_DIR / "static"
+NOM_HL = "mes_examens_hors_ligne.html"
+CONFIG_QR = APP_DIR / "config_qr.json"
+
+
+def _qr_config_lire() -> dict:
+    try:
+        return json.loads(CONFIG_QR.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _qr_config_ecrire(d: dict) -> None:
+    try:
+        CONFIG_QR.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _assurer_static() -> bool:
+    """Active enableStaticServing ; True si le fichier de config vient d'être créé/modifié (redémarrage requis)."""
+    cfg = APP_DIR / ".streamlit" / "config.toml"
+    try:
+        if not cfg.exists():
+            cfg.parent.mkdir(exist_ok=True)
+            cfg.write_text("[server]\nenableStaticServing = true\n", encoding="utf-8")
+            return True
+        txt = cfg.read_text(encoding="utf-8")
+        if "enableStaticServing" not in txt:
+            cfg.write_text(txt.rstrip() + "\n\n[server]\nenableStaticServing = true\n", encoding="utf-8")
+            return True
+    except OSError:
+        pass
+    return False
 
 
 @st.cache_data(show_spinner=False)
@@ -1547,6 +1608,14 @@ def _afficher_recherche_surveillant() -> None:
     except Exception as exc:
         st.error(f"Planning illisible : {exc}")
         return
+    cfg_qr = _qr_config_lire()
+    if cfg_qr.get("hors_ligne"):
+        with st.expander("📥 Utiliser sans connexion internet"):
+            st.write("Téléchargez la page hors connexion une fois, enregistrez-la sur votre téléphone : elle fonctionnera ensuite sans internet (étudiants et enseignants).")
+            png_hl = _qr_png(cfg_qr["hors_ligne"])
+            if png_hl:
+                st.image(png_hl, width=200)
+            st.markdown(f"[📥 Ouvrir / télécharger la page hors connexion]({cfg_qr['hors_ligne']})")
     t1, t2 = st.tabs(["🎓 Étudiant", "🧑‍🏫 Surveillant"])
     with t1:
         _ui_etudiant(df)
@@ -1652,8 +1721,8 @@ def _afficher_planning_surveillance() -> None:
         st.warning("Aucune épreuve ne correspond à ces choix.")
         return
     _sv_publier_donnees(data_sv)
-    qr_uri = ""
-    with st.expander("📱 QR code « Mes examens » (étudiants et surveillants)"):
+    qr_tv: list = []
+    with st.expander("📱 QR codes « Mes examens » (étudiants et enseignants : en ligne / hors connexion)"):
         fic_et = st.file_uploader("🎓 Liste des étudiants (.xlsx, une feuille par promotion : Matricule, Nom, Prénom, Groupe, Local d'examen…)", type=["xlsx"], key="et_upload")
         if fic_et is not None:
             try:
@@ -1664,36 +1733,55 @@ def _afficher_planning_surveillance() -> None:
                 st.error(f"Fichier illisible : {exc}")
         elif FICHIER_ET_PUBLIE.exists():
             st.caption("Une liste d'étudiants est déjà publiée.")
-        if FICHIER_ET_PUBLIE.exists():
-            if st.button("⚙️ Préparer les exports hors connexion (page HTML + QR personnels)", key="et_prep"):
-                try:
-                    with st.spinner("Génération en cours…"):
-                        liste_et = _et_df(FICHIER_ET_PUBLIE.read_bytes())
-                        html_hl, zip_qr = _et_exports_hors_ligne(liste_et, _sv_df_plat(data_sv), "Faculté de génie électrique - UDL-SBA")
-                    st.session_state["et_exports"] = (html_hl, zip_qr, len(liste_et))
-                except Exception as exc:
-                    st.error(f"Export impossible : {exc}")
-            exp = st.session_state.get("et_exports")
-            if exp:
-                st.success(f"{exp[2]} étudiants traités.")
-                st.download_button("📥 Page HTML « Mes examens » hors connexion", data=exp[0].encode("utf-8"), file_name="Mes_examens_hors_ligne.html", mime="text/html")
-                st.download_button("📥 QR codes personnels (ZIP, un PNG par étudiant)", data=exp[1], file_name="QR_etudiants.zip", mime="application/zip")
+        if st.button("⚙️ Préparer la page hors connexion (étudiants + enseignants) et les QR personnels", key="et_prep"):
+            try:
+                with st.spinner("Génération en cours…"):
+                    liste_et = _et_df(FICHIER_ET_PUBLIE.read_bytes()) if FICHIER_ET_PUBLIE.exists() else None
+                    html_hl, zip_qr = _et_exports_hors_ligne(liste_et, _sv_df_plat(data_sv), "Faculté de génie électrique - UDL-SBA")
+                    STATIC_DIR.mkdir(exist_ok=True)
+                    (STATIC_DIR / NOM_HL).write_text(html_hl, encoding="utf-8")
+                    if _assurer_static():
+                        st.warning("Le service de fichiers statiques vient d'être activé : redémarrez l'application une fois.")
+                st.session_state["et_exports"] = (html_hl, zip_qr, 0 if liste_et is None else len(liste_et))
+            except Exception as exc:
+                st.error(f"Export impossible : {exc}")
+        exp = st.session_state.get("et_exports")
+        if exp:
+            st.success(f"Page hors connexion prête ({exp[2]} étudiants).")
+            st.download_button("📥 Page HTML hors connexion (étudiants + enseignants)", data=exp[0].encode("utf-8"), file_name="Mes_examens_hors_ligne.html", mime="text/html")
+            if exp[2]:
+                st.download_button("📥 QR codes personnels des étudiants (ZIP)", data=exp[1], file_name="QR_etudiants.zip", mime="application/zip")
         url_app = st.text_input("Adresse publique de l'application", key="sv_url_app", placeholder="https://mon-application.streamlit.app")
+        url_hl_perso = st.text_input("Adresse du fichier hors connexion (facultatif : sinon fichier statique de l'application)", key="sv_url_hl",
+                                     placeholder="https://monsite.github.io/mes_examens_hors_ligne.html")
         if url_app.strip():
-            lien = url_app.strip().rstrip("/") + "/?mode=recherche"
-            png = _qr_png(lien)
-            if png is None:
-                st.error("Ajoutez « qrcode[pil] » à requirements.txt pour générer le QR code.")
+            base = url_app.strip().rstrip("/")
+            liens = [("En ligne", base + "/?mode=recherche")]
+            if url_hl_perso.strip():
+                liens.append(("Hors connexion", url_hl_perso.strip()))
+            elif (STATIC_DIR / NOM_HL).exists():
+                liens.append(("Hors connexion", base + "/app/static/" + NOM_HL))
             else:
-                st.image(png, width=220, caption=lien)
-                st.download_button("📥 Télécharger le QR code (PNG)", data=png, file_name="QR_recherche_surveillance.png", mime="image/png")
-                if st.checkbox("Afficher ce QR code sur l'écran TV", value=True, key="sv_qr_tv"):
-                    qr_uri = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
-        st.caption("Le scan ouvre une page mobile : l'étudiant saisit son matricule et voit tous ses examens (jour, heure, lieu). Onglet Surveillant : recherche par nom.")
+                st.info("Préparez d'abord la page hors connexion pour obtenir le second QR code.")
+            cols_qr = st.columns(len(liens))
+            for k, (col, (lab, lien)) in enumerate(zip(cols_qr, liens)):
+                png = _qr_png(lien)
+                if png is None:
+                    st.error("Ajoutez « qrcode[pil] » à requirements.txt pour générer les QR codes.")
+                    break
+                with col:
+                    st.image(png, width=200, caption=f"{'🌐' if k == 0 else '📥'} {lab}")
+                    st.caption(lien)
+                    st.download_button(f"📥 QR {lab}", data=png, file_name=f"QR_{lab.replace(' ', '_')}.png", mime="image/png", key=f"dlqr_{k}")
+                qr_tv.append((("🌐 " if k == 0 else "📥 ") + lab, "data:image/png;base64," + base64.b64encode(png).decode("ascii")))
+            if qr_tv and not st.checkbox("Afficher ces QR codes sur l'écran TV", value=True, key="sv_qr_tv"):
+                qr_tv = []
+            _qr_config_ecrire({"en_ligne": liens[0][1], "hors_ligne": liens[1][1] if len(liens) > 1 else ""})
+        st.caption("Deux accès : le lien de la plateforme (internet requis) ou le fichier HTML à enregistrer sur le téléphone (fonctionne ensuite sans connexion). Même choix pour les étudiants (matricule) et les enseignants (nom).")
     publications_sv = [p for p in _charger_publications() if _publication_en_cours(p)]
     titre = "Planning de surveillance des examens — Faculté de génie électrique - UDL-SBA"
     sous = f"{len(promos_sel)} promotion(s) · défilement automatique"
-    tv = _page_html_surveillance(grilles, titre, sous, duree=duree, portee=portee, periode=periode, vitesse=vitesse, qr=qr_uri, avec_globale=avec_globale,
+    tv = _page_html_surveillance(grilles, titre, sous, duree=duree, portee=portee, periode=periode, vitesse=vitesse, qr=qr_tv, avec_globale=avec_globale,
                                  masquer_vides=masquer_vides, publications=publications_sv)
     st.subheader("📺 Aperçu de l'affichage TV")
     components.html(tv, height=760, scrolling=False)
