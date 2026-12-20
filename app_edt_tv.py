@@ -1025,7 +1025,7 @@ input[type=range]{width:120px} input[type=checkbox]{width:17px;height:17px;accen
 table.g{--fs:clamp(15px,1.2vw,27px);border-collapse:collapse;width:100%;table-layout:fixed;font-family:Arial,Helvetica,sans-serif;background:#fff}
 table.g.big{--fs:clamp(20px,1.7vw,40px)} .plabel{color:#fde68a;font-size:.7em} #goto,#dayPick{max-width:380px} #dayWrap[hidden]{display:none}
 body.kiosk .tools,body.kiosk .progress{display:none}
-.qrbox{display:flex;flex-direction:row;align-items:flex-start;gap:10px;margin-left:auto;margin-right:18px;background:#fff;color:#0f172a;padding:6px;border-radius:8px;font-size:12px;font-weight:800;text-align:center} .qrbox[hidden]{display:none} .qrbox img{width:clamp(80px,7vw,130px);height:auto;display:block} .qrbox figure{margin:0;text-align:center} .qrbox figcaption{font-size:clamp(11px,.9vw,16px);font-weight:800;margin-top:2px}
+.qrbox{display:flex;flex-direction:column;align-items:center;flex:0 0 auto;background:#fff;color:#0f172a;padding:8px;border-radius:10px;font-weight:800;text-align:center} .qrbox[hidden]{display:none} .qrbox img{width:clamp(110px,9.5vw,190px);height:auto;display:block} .qrbox figure{margin:0;text-align:center} .qrbox figcaption{font-size:clamp(12px,1vw,18px);font-weight:900;margin-top:3px} .top .brand{flex:1;min-width:0;padding:0 18px}
 table.g.mid{--fs:clamp(14px,1.02vw,23px)} table.g.dense{--fs:clamp(12px,.8vw,19px)}
 table.g thead th{position:sticky;top:0;z-index:3;box-shadow:0 -12px 0 #07111f}
 table.g th{background:#1e3a8a;color:#fff;padding:12px 8px;border:1px solid #1e3a8a;text-align:center;font-size:clamp(17px,1.35vw,30px)}
@@ -1040,7 +1040,7 @@ table.g td.e{border:1px solid #cbd5e1;background:#f8fafc}
 @media(max-width:800px){.top{flex-direction:column;align-items:flex-start} table.g{table-layout:auto;min-width:900px}}
 </style></head>
 <body>
-<header class="top"><div class="brand"><h1>__TITLE__</h1><p id="subtitle">__SUBTITLE__</p></div><div class="qrbox" id="qrbox" hidden></div><div class="clock"><span id="clock">--:--:--</span><small id="date"></small></div></header>
+<header class="top"><div class="qrbox" id="qrL" hidden></div><div class="brand"><h1>__TITLE__</h1><p id="subtitle">__SUBTITLE__</p></div><div class="clock"><span id="clock">--:--:--</span><small id="date"></small></div><div class="qrbox" id="qrR" hidden></div></header>
 <div class="tools">
   <button id="prevBtn" type="button" title="Promotion précédente">◀</button>
   <button id="pauseBtn" type="button">⏸ Pause</button>
@@ -1190,7 +1190,7 @@ function peekTools(){if(!document.fullscreenElement)return;setKiosk(false);clear
 document.addEventListener('fullscreenchange',()=>{clearTimeout(kioskTimer);setKiosk(!!document.fullscreenElement);});
 document.addEventListener('mousemove',peekTools);document.addEventListener('touchstart',peekTools);
 document.addEventListener('keydown',e=>{if(e.key==='h'||e.key==='H')setKiosk(!document.body.classList.contains('kiosk'));});
-if(OPTS.qr&&OPTS.qr.length){$('qrbox').innerHTML=OPTS.qr.map(q=>'<figure><img src="'+q[1]+'" alt="QR"><figcaption>'+esc(q[0])+'</figcaption></figure>').join('');$('qrbox').hidden=false;}
+if(OPTS.qr&&OPTS.qr.length){[['qrL',OPTS.qr[0]],['qrR',OPTS.qr[1]]].forEach(([id,q])=>{if(q){$(id).innerHTML='<figure><img src="'+q[1]+'" alt="QR"><figcaption>'+esc(q[0])+'</figcaption></figure>';$(id).hidden=false;}});}
 fillViews(); fillDayPick(); syncDayWrap(); setInterval(tick,1000); tick(); render(); requestAnimationFrame(frame);
 </script></body></html>"""
 
