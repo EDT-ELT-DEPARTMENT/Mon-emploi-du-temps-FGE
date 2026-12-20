@@ -724,9 +724,9 @@ def _sv_plage(creneau: Any):
 
 
 SV_NOUV = {
-    "date": "Date", "jour": "Jour", "heure": "Créneau horaire", "creneauhoraire": "Créneau horaire", "horaire": "Créneau horaire",
+    "date": "Date", "jour": "Jour", "heure": "Créneau horaire", "heures": "Créneau horaire", "creneau": "Créneau horaire", "creneauhoraire": "Créneau horaire", "horaire": "Créneau horaire",
     "matiere": "Matière", "promotion": "Promotion", "chargedematiere": "Chargé de matière",
-    "lieu": "Lieu", "role": "Rôle", "statut": "Statut surveillant",
+    "lieu": "Lieu", "salle": "Lieu", "local": "Lieu", "role": "Rôle", "fonction": "Rôle", "statut": "Statut surveillant",
     "surveillant": "Surveillant", "enseignant": "Surveillant", "nom": "Surveillant", "nomprenom": "Surveillant",
 }
 
@@ -740,14 +740,32 @@ def _sv_renommer_feuille(d: pd.DataFrame) -> pd.DataFrame:
     return d.rename(columns=ren)
 
 
+def _sv_lire_feuille(xl: "pd.ExcelFile", nom: str):
+    """Lit une feuille en cherchant la ligne d'en-têtes dans les 25 premières lignes (titres éventuels au-dessus)."""
+    brut = xl.parse(nom, dtype=str, header=None)
+    if brut.empty:
+        return None
+    for i in range(min(25, len(brut))):
+        cols = [SV_NOUV.get(_sv_norm(v)) for v in brut.iloc[i].tolist()]
+        if {"Date", "Matière", "Promotion"} <= set(cols) and "Créneau horaire" in cols:
+            d = brut.iloc[i + 1:].copy()
+            noms, vus = [], set()
+            for c, v in zip(cols, brut.iloc[i].tolist()):
+                c = c if (c and c not in vus) else "_x" + str(len(noms))
+                vus.add(c)
+                noms.append(c)
+            d.columns = noms
+            return d.reset_index(drop=True)
+    return None
+
+
 def _sv_est_format_surveillants(xl: "pd.ExcelFile") -> bool:
-    """Nouveau format : une feuille par enseignant avec Date, Heure, Matière, Promotion, Lieu, Rôle, Statut."""
     for n in xl.sheet_names:
         try:
-            cols = set(_sv_renommer_feuille(xl.parse(n, dtype=str, nrows=2)).columns)
+            d = _sv_lire_feuille(xl, n)
         except Exception:
             continue
-        if {"Date", "Créneau horaire", "Matière", "Promotion", "Lieu"} <= cols and ("Rôle" in cols or "Statut surveillant" in cols):
+        if d is not None and ("Lieu" in d.columns or "Rôle" in d.columns):
             return True
     return False
 
@@ -757,8 +775,8 @@ def _sv_df_surveillants(xl: "pd.ExcelFile") -> pd.DataFrame:
     Le nom du surveillant est lu dans la colonne Surveillant si elle existe, sinon dans le nom de la feuille."""
     parts = []
     for n in xl.sheet_names:
-        d = _sv_renommer_feuille(xl.parse(n, dtype=str))
-        if not {"Date", "Créneau horaire", "Matière", "Promotion"} <= set(d.columns):
+        d = _sv_lire_feuille(xl, n)
+        if d is None:
             continue
         if "Surveillant" not in d.columns:
             d["Surveillant"] = n.strip()
@@ -849,7 +867,8 @@ def _sv_df_depuis_excel(data: bytes) -> pd.DataFrame:
             if any(_sv_norm(c) == "promotion" for c in d.columns):
                 parts.append(d)
         if not parts:
-            raise ValueError("aucune feuille de programmation reconnue (colonnes Promotion, Matière, Date, Créneau horaire).")
+            raise ValueError("aucune feuille de programmation reconnue (colonnes Promotion, Matière, Date, Créneau horaire). Feuilles lues : "
+                             + " | ".join(f"{n} → {list(xl.parse(n, dtype=str, nrows=0).columns)[:10]}" for n in xl.sheet_names[:4]))
         df = pd.concat(parts, ignore_index=True)
     renom = {}
     for c in df.columns:
