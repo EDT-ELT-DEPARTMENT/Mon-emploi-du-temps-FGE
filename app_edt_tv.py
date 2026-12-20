@@ -1212,7 +1212,7 @@ FICHIER_SV_PUBLIE = APP_DIR / "donnees_surveillance_publiees.xlsx"
 
 
 @st.cache_data(show_spinner=False)
-def _sv_df_plat(data: bytes) -> pd.DataFrame:
+def _sv_df_plat(data: bytes, version: int = 3) -> pd.DataFrame:
     """Une ligne par surveillant et par épreuve (pour la recherche personnelle)."""
     xl = pd.ExcelFile(io.BytesIO(data))
     parts = []
@@ -1493,7 +1493,7 @@ def _et_exports_hors_ligne(liste, df_plat: pd.DataFrame, titre: str, avec_qr: bo
 
 
 @st.cache_data(show_spinner=False)
-def _html_hl_depuis(data_sv: bytes, data_et) -> str:
+def _html_hl_depuis(data_sv: bytes, data_et, version: int = 3) -> str:
     liste = _et_df(data_et) if data_et else None
     return _et_exports_hors_ligne(liste, _sv_df_plat(data_sv), "Faculté de génie électrique - UDL-SBA", avec_qr=False)[0]
 
@@ -1551,7 +1551,7 @@ def _assurer_static() -> bool:
 
 
 @st.cache_data(show_spinner=False)
-def _et_df(data: bytes) -> pd.DataFrame:
+def _et_df(data: bytes, version: int = 3) -> pd.DataFrame:
     """Liste des étudiants : Matricule + Promotion (Nom, Prénom, Groupe, Lieu facultatifs). Toutes feuilles."""
     xl = pd.ExcelFile(io.BytesIO(data))
     parts = []
