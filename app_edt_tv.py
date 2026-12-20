@@ -1292,6 +1292,142 @@ ET_ALIAS = {
 }
 
 
+ET_HTML = r"""<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Mes examens</title>
+<style>
+body{margin:0;font-family:Arial,Helvetica,sans-serif;background:#0f172a;color:#f8fafc;padding:16px;max-width:640px;margin:auto}
+h1{font-size:22px} input{width:100%;padding:14px;font-size:18px;border-radius:10px;border:1px solid #93c5fd;box-sizing:border-box}
+button{width:100%;margin-top:10px;padding:14px;font-size:18px;font-weight:800;border:none;border-radius:10px;background:#0ea5e9;color:#001a2a}
+.card{background:#1e3a8a;border-radius:12px;padding:12px 14px;margin:10px 0;border-left:6px solid #38bdf8}
+.card b{display:block;font-size:18px}.me{background:#14532d;border-radius:12px;padding:12px 14px;margin:12px 0}.small{color:#cbd5e1;font-size:13px}
+</style></head><body>
+<h1>🔎 Mes examens</h1><p class="small">Fonctionne sans connexion une fois cette page enregistrée. __TITRE__</p>
+<input id="m" inputmode="numeric" placeholder="Votre matricule" autocomplete="off"><button id="go">Voir mes examens</button>
+<div id="out"></div>
+<script>
+const D=__DATA__;
+__SHA__
+const out=document.getElementById('out');
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function show(mat){
+  const key=sha256(String(mat).toLowerCase().replace(/[^a-z0-9]/g,''));
+  const s=D.s[key];
+  if(!s){out.innerHTML='<div class="card">Matricule introuvable.</div>';return false;}
+  const p=D.p[s[0]];
+  out.innerHTML='<div class="me">🎓 '+esc(p.n)+(s[1]?' · '+esc(s[1]):'')+(s[2]?'<br>📍 Votre salle : '+esc(s[2]):'')+'</div>'+
+    p.e.map(r=>'<div class="card"><b>📅 '+esc(r[0])+' '+esc(r[1])+' — 🕒 '+esc(r[2])+'</b>📘 '+esc(r[3])+'<br><b>📍 '+esc(s[2]||r[4]||'Lieu non affecté')+'</b></div>').join('');
+  try{localStorage.setItem('exam_mat',mat);}catch(e){}
+  return true;
+}
+document.getElementById('go').onclick=()=>{const v=document.getElementById('m').value.trim();if(v)show(v);};
+document.getElementById('m').addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('go').click();});
+try{const m=localStorage.getItem('exam_mat');if(m){document.getElementById('m').value=m;show(m);}}catch(e){}
+</script></body></html>"""
+
+
+ET_MOTS_LISTE = {"liste", "generale", "generales", "etudiants", "etudiant", "promotion", "promo", "des", "de", "la", "les", "d"}
+ET_SHA_JS = r"""function sha256(msg){
+  const bytes=new TextEncoder().encode(msg),K=[],H=[];let n=2,c=0;
+  const isP=x=>{for(let i=2;i*i<=x;i++)if(x%i===0)return false;return true;};
+  while(c<64){if(isP(n)){if(c<8)H[c]=((Math.pow(n,.5)%1)*4294967296)|0;K[c]=((Math.pow(n,1/3)%1)*4294967296)|0;c++;}n++;}
+  const len=bytes.length,total=(((len+8)>>6)+1)*64,buf=new Uint8Array(total);buf.set(bytes);buf[len]=0x80;
+  const dv=new DataView(buf.buffer);dv.setUint32(total-4,(len*8)>>>0);dv.setUint32(total-8,Math.floor(len*8/4294967296));
+  let h=H.slice();const W=new Int32Array(64);
+  for(let off=0;off<total;off+=64){
+    for(let i=0;i<16;i++)W[i]=dv.getInt32(off+i*4);
+    for(let i=16;i<64;i++){const a=W[i-15],b=W[i-2];const s0=((a>>>7)|(a<<25))^((a>>>18)|(a<<14))^(a>>>3);const s1=((b>>>17)|(b<<15))^((b>>>19)|(b<<13))^(b>>>10);W[i]=(W[i-16]+s0+W[i-7]+s1)|0;}
+    let [a,b,c2,d,e,f,g,hh]=h;
+    for(let i=0;i<64;i++){const S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7));const ch=(e&f)^(~e&g);const t1=(hh+S1+ch+K[i]+W[i])|0;const S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10));const mj=(a&b)^(a&c2)^(b&c2);const t2=(S0+mj)|0;hh=g;g=f;f=e;e=(d+t1)|0;d=c2;c2=b;b=a;a=(t1+t2)|0;}
+    h=[(h[0]+a)|0,(h[1]+b)|0,(h[2]+c2)|0,(h[3]+d)|0,(h[4]+e)|0,(h[5]+f)|0,(h[6]+g)|0,(h[7]+hh)|0];
+  }
+  return h.map(x=>(x>>>0).toString(16).padStart(8,'0')).join('');
+}"""
+
+
+def _et_promo_depuis_feuille(nom: str) -> str:
+    """« Liste générale ING1 » -> « ING1 »."""
+    mots = [m for m in re.split(r"[\s_\-–—.:]+", str(nom).strip()) if m and _sv_norm(m) not in ET_MOTS_LISTE]
+    return " ".join(mots) or str(nom).strip()
+
+
+def _et_promo_planning(df: pd.DataFrame, promo: str) -> str:
+    """Promotion du planning qui correspond à celle de l'étudiant (exacte, contenue, ou mêmes caractères)."""
+    planning = sorted({p for p in df["Promotion"] if p}, key=len, reverse=True)
+    n = _sv_norm(promo)
+    for p in planning:
+        if _sv_norm(p) == n:
+            return p
+    for p in planning:
+        if _sv_norm(p) and _sv_norm(p) in n:
+            return p
+    for p in planning:
+        if n and n in _sv_norm(p):
+            return p
+    cle = lambda x: "".join(sorted(_sv_norm(x)))
+    for p in planning:
+        if cle(p) == cle(promo):
+            return p
+    return ""
+
+
+def _et_payload(nom: str, mat: str, promo: str, groupe: str, ex: pd.DataFrame, lieu_perso: str = "") -> str:
+    """Texte lisible par n'importe quel lecteur de QR code, sans connexion."""
+    lignes = ["MES EXAMENS", f"{nom} - Mat. {mat}", " ".join(x for x in (promo, groupe) if x)]
+    if lieu_perso:
+        lignes.append(f"Salle: {lieu_perso}")
+    for _, r in ex.iterrows():
+        lieu = lieu_perso or "/".join(r["Lieux"]) or "lieu a definir"
+        lignes.append(f"{r['Date'][:5]} {r['Jour'][:3]} {r['Créneau horaire']} | {r['Matière']} | {lieu}")
+    txt = ""
+    for l in lignes:
+        if len(txt) + len(l) + 1 > 1700:
+            break
+        txt += l + "\n"
+    return txt.strip()
+
+
+def _qr_png_texte(texte: str):
+    try:
+        import qrcode
+        from qrcode.constants import ERROR_CORRECT_L
+    except ImportError:
+        return None
+    q = qrcode.QRCode(error_correction=ERROR_CORRECT_L, box_size=5, border=2)
+    q.add_data(texte)
+    q.make(fit=True)
+    buf = io.BytesIO()
+    q.make_image().save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _et_exports_hors_ligne(liste: pd.DataFrame, df_plat: pd.DataFrame, titre: str):
+    """(html hors ligne, zip de QR personnels). Le HTML ne contient aucun nom : clés = empreintes SHA-256 des matricules."""
+    import hashlib, zipfile
+    promos: dict = {}
+    idx: dict = {}
+    etu: dict = {}
+    zbuf = io.BytesIO()
+    cache: dict = {}
+    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
+        for _, e in liste.iterrows():
+            cle_p = e["Promotion"]
+            if cle_p not in cache:
+                cache[cle_p] = _et_examens(df_plat, _et_promo_planning(df_plat, cle_p) or cle_p)
+            ex = cache[cle_p]
+            if cle_p not in idx:
+                idx[cle_p] = len(promos)
+                promos[len(promos)] = {"n": cle_p, "e": [[r["Jour"], r["Date"], r["Créneau horaire"], r["Matière"], " / ".join(r["Lieux"])] for _, r in ex.iterrows()]}
+            grp = " ".join(x for x in (e["Groupe"], e["Sous-groupe"]) if x)
+            etu[hashlib.sha256(e["_mat"].encode()).hexdigest()] = [idx[cle_p], grp, e["Lieu"]]
+            if not ex.empty:
+                png = _qr_png_texte(_et_payload((e["Nom"] + " " + e["Prénom"]).strip() or e["Matricule"], e["Matricule"], cle_p, grp, ex, e["Lieu"]))
+                if png:
+                    z.writestr(f"{re.sub(r'[^A-Za-z0-9]+', '_', cle_p)}/{e['Matricule']}.png", png)
+    data = json.dumps({"p": [promos[i] for i in range(len(promos))], "s": etu}, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    html = ET_HTML.replace("__TITRE__", htmlmod.escape(titre)).replace("__SHA__", ET_SHA_JS).replace("__DATA__", data)
+    return html, zbuf.getvalue()
+
+
 @st.cache_data(show_spinner=False)
 def _et_df(data: bytes) -> pd.DataFrame:
     """Liste des étudiants : Matricule + Promotion (Nom, Prénom, Groupe, Lieu facultatifs). Toutes feuilles."""
@@ -1310,7 +1446,7 @@ def _et_df(data: bytes) -> pd.DataFrame:
                 d = brut.iloc[i + 1:].copy()
                 d.columns = noms
                 if "Promotion" not in d.columns:
-                    d["Promotion"] = n.strip()
+                    d["Promotion"] = _et_promo_depuis_feuille(n)
                 parts.append(d)
                 break
     if not parts:
@@ -1327,10 +1463,8 @@ def _et_df(data: bytes) -> pd.DataFrame:
 
 def _et_examens(df: pd.DataFrame, promotion: str) -> pd.DataFrame:
     """Examens d'une promotion : une ligne par (date, créneau, matière) avec tous les lieux."""
-    cle = lambda x: "".join(sorted(_sv_norm(x)))
-    d = df[df["Promotion"].map(_sv_norm) == _sv_norm(promotion)]
-    if d.empty:
-        d = df[df["Promotion"].map(cle) == cle(promotion)]
+    p = _et_promo_planning(df, promotion)
+    d = df[df["Promotion"] == p] if p else df.iloc[0:0]
     if d.empty:
         return d
     lignes = []
@@ -1389,6 +1523,15 @@ def _ui_etudiant(df: pd.DataFrame) -> None:
     st.subheader(f"📋 {len(ex)} examen(s)")
     for _, r in ex.iterrows():
         _carte_examen(r, lieu_perso)
+    if liste is not None and not ex.empty:
+        nom_aff = (e["Nom"] + " " + e["Prénom"]).strip() or e["Matricule"]
+        png = _qr_png_texte(_et_payload(nom_aff, e["Matricule"], promo, " ".join(x for x in (e["Groupe"], e["Sous-groupe"]) if x), ex, lieu_perso))
+        if png:
+            st.divider()
+            st.markdown("**💾 Hors connexion** : enregistrez ce QR code personnel (capture d'écran ou téléchargement). "
+                        "Il contient tous vos examens ; l'appareil photo du téléphone peut le lire sans internet.")
+            st.image(png, width=260)
+            st.download_button("📥 Télécharger mon QR code", data=png, file_name=f"examens_{e['Matricule']}.png", mime="image/png")
 
 
 def _afficher_recherche_surveillant() -> None:
@@ -1521,6 +1664,20 @@ def _afficher_planning_surveillance() -> None:
                 st.error(f"Fichier illisible : {exc}")
         elif FICHIER_ET_PUBLIE.exists():
             st.caption("Une liste d'étudiants est déjà publiée.")
+        if FICHIER_ET_PUBLIE.exists():
+            if st.button("⚙️ Préparer les exports hors connexion (page HTML + QR personnels)", key="et_prep"):
+                try:
+                    with st.spinner("Génération en cours…"):
+                        liste_et = _et_df(FICHIER_ET_PUBLIE.read_bytes())
+                        html_hl, zip_qr = _et_exports_hors_ligne(liste_et, _sv_df_plat(data_sv), "Faculté de génie électrique - UDL-SBA")
+                    st.session_state["et_exports"] = (html_hl, zip_qr, len(liste_et))
+                except Exception as exc:
+                    st.error(f"Export impossible : {exc}")
+            exp = st.session_state.get("et_exports")
+            if exp:
+                st.success(f"{exp[2]} étudiants traités.")
+                st.download_button("📥 Page HTML « Mes examens » hors connexion", data=exp[0].encode("utf-8"), file_name="Mes_examens_hors_ligne.html", mime="text/html")
+                st.download_button("📥 QR codes personnels (ZIP, un PNG par étudiant)", data=exp[1], file_name="QR_etudiants.zip", mime="application/zip")
         url_app = st.text_input("Adresse publique de l'application", key="sv_url_app", placeholder="https://mon-application.streamlit.app")
         if url_app.strip():
             lien = url_app.strip().rstrip("/") + "/?mode=recherche"
