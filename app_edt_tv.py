@@ -1287,7 +1287,8 @@ ET_ALIAS = {
     "matricule": "Matricule", "nmatricule": "Matricule", "numerodematricule": "Matricule",
     "nom": "Nom", "nomprenom": "Nom", "nometprenom": "Nom", "etudiant": "Nom", "prenom": "Prénom",
     "promotion": "Promotion", "niveau": "Promotion", "groupe": "Groupe", "section": "Section",
-    "lieu": "Lieu", "salle": "Lieu", "amphi": "Lieu",
+    "lieu": "Lieu", "salle": "Lieu", "amphi": "Lieu", "localdexamen": "Lieu", "localexamen": "Lieu", "local": "Lieu",
+    "sousgroupe": "Sous-groupe", "sg": "Sous-groupe",
 }
 
 
@@ -1300,7 +1301,7 @@ def _et_df(data: bytes) -> pd.DataFrame:
         brut = xl.parse(n, dtype=str, header=None)
         for i in range(min(25, len(brut))):
             cols = [ET_ALIAS.get(_sv_norm(v)) for v in brut.iloc[i].tolist()]
-            if "Matricule" in cols and "Promotion" in cols:
+            if "Matricule" in cols:
                 noms, vus = [], set()
                 for c in cols:
                     c = c if (c and c not in vus) else "_x" + str(len(noms))
@@ -1308,12 +1309,14 @@ def _et_df(data: bytes) -> pd.DataFrame:
                     noms.append(c)
                 d = brut.iloc[i + 1:].copy()
                 d.columns = noms
+                if "Promotion" not in d.columns:
+                    d["Promotion"] = n.strip()
                 parts.append(d)
                 break
     if not parts:
-        raise ValueError("colonnes Matricule et Promotion introuvables.")
+        raise ValueError("colonne Matricule introuvable dans les feuilles.")
     df = pd.concat(parts, ignore_index=True)
-    for c in ("Matricule", "Nom", "Prénom", "Promotion", "Groupe", "Section", "Lieu"):
+    for c in ("Matricule", "Nom", "Prénom", "Promotion", "Groupe", "Sous-groupe", "Section", "Lieu"):
         if c not in df.columns:
             df[c] = ""
         df[c] = df[c].map(_sv_txt)
@@ -1324,7 +1327,10 @@ def _et_df(data: bytes) -> pd.DataFrame:
 
 def _et_examens(df: pd.DataFrame, promotion: str) -> pd.DataFrame:
     """Examens d'une promotion : une ligne par (date, créneau, matière) avec tous les lieux."""
+    cle = lambda x: "".join(sorted(_sv_norm(x)))
     d = df[df["Promotion"].map(_sv_norm) == _sv_norm(promotion)]
+    if d.empty:
+        d = df[df["Promotion"].map(cle) == cle(promotion)]
     if d.empty:
         return d
     lignes = []
@@ -1365,7 +1371,7 @@ def _ui_etudiant(df: pd.DataFrame) -> None:
         e = trouve.iloc[0]
         promo = e["Promotion"]
         st.success(f"👤 {(e['Nom'] + ' ' + e['Prénom']).strip() or e['Matricule']} · 🎓 {promo}"
-                   + (f" · Groupe {e['Groupe']}" if e["Groupe"] else ""))
+                   + (f" · Groupe {e['Groupe']}" if e["Groupe"] else "") + (f" · {e['Sous-groupe']}" if e["Sous-groupe"] else ""))
         lieu_perso = e["Lieu"]
     else:
         promos = sorted({p for p in df["Promotion"] if p}, key=_sv_cle_nat)
@@ -1373,8 +1379,13 @@ def _ui_etudiant(df: pd.DataFrame) -> None:
         lieu_perso = ""
     ex = _et_examens(df, promo)
     if ex.empty:
-        st.warning(f"Aucun examen trouvé pour la promotion « {promo} ».")
-        return
+        st.warning(f"Votre promotion « {promo} » n'a pas le même nom dans le planning. Choisissez-la dans la liste :")
+        promos_pl = sorted({p for p in df["Promotion"] if p}, key=_sv_cle_nat)
+        choix = st.selectbox("Promotion du planning", [""] + promos_pl, format_func=lambda x: x or "— choisir —", key="et_promo_manuelle")
+        if not choix:
+            return
+        ex = _et_examens(df, choix)
+        lieu_perso = lieu_perso
     st.subheader(f"📋 {len(ex)} examen(s)")
     for _, r in ex.iterrows():
         _carte_examen(r, lieu_perso)
@@ -1500,7 +1511,7 @@ def _afficher_planning_surveillance() -> None:
     _sv_publier_donnees(data_sv)
     qr_uri = ""
     with st.expander("📱 QR code « Mes examens » (étudiants et surveillants)"):
-        fic_et = st.file_uploader("🎓 Liste des étudiants (.xlsx : Matricule, Nom, Prénom, Promotion, [Groupe], [Lieu])", type=["xlsx"], key="et_upload")
+        fic_et = st.file_uploader("🎓 Liste des étudiants (.xlsx, une feuille par promotion : Matricule, Nom, Prénom, Groupe, Local d'examen…)", type=["xlsx"], key="et_upload")
         if fic_et is not None:
             try:
                 n_et = len(_et_df(fic_et.getvalue()))
