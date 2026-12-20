@@ -1420,7 +1420,7 @@ def _qr_png_texte(texte: str):
     return buf.getvalue()
 
 
-def _et_exports_hors_ligne(liste, df_plat: pd.DataFrame, titre: str):
+def _et_exports_hors_ligne(liste, df_plat: pd.DataFrame, titre: str, avec_qr: bool = True):
     """(html hors ligne étudiants + enseignants, zip de QR personnels).
     Étudiants : clés = empreintes SHA-256 des matricules (aucun nom). Enseignants : planning de surveillance."""
     import hashlib, zipfile
@@ -1440,7 +1440,7 @@ def _et_exports_hors_ligne(liste, df_plat: pd.DataFrame, titre: str):
                 promos[len(promos)] = {"n": cle_p, "e": [[r["Jour"], r["Date"], r["Créneau horaire"], r["Matière"], " / ".join(r["Lieux"])] for _, r in ex.iterrows()]}
             grp = " ".join(x for x in (e["Groupe"], e["Sous-groupe"]) if x)
             etu[hashlib.sha256(e["_mat"].encode()).hexdigest()] = [idx[cle_p], grp, e["Lieu"]]
-            if not ex.empty:
+            if avec_qr and not ex.empty:
                 png = _qr_png_texte(_et_payload((e["Nom"] + " " + e["Prénom"]).strip() or e["Matricule"], e["Matricule"], cle_p, grp, ex, e["Lieu"]))
                 if png:
                     z.writestr(f"{re.sub(r'[^A-Za-z0-9]+', '_', cle_p)}/{e['Matricule']}.png", png)
@@ -1451,6 +1451,28 @@ def _et_exports_hors_ligne(liste, df_plat: pd.DataFrame, titre: str):
     html = (ET_HTML.replace("__TITRE__", htmlmod.escape(titre)).replace("__SHA__", ET_SHA_JS)
             .replace("__PROFS__", sj(profs)).replace("__DATA__", sj({"p": [promos[i] for i in range(len(promos))], "s": etu})))
     return html, zbuf.getvalue()
+
+
+@st.cache_data(show_spinner=False)
+def _html_hl_depuis(data_sv: bytes, data_et) -> str:
+    liste = _et_df(data_et) if data_et else None
+    return _et_exports_hors_ligne(liste, _sv_df_plat(data_sv), "Faculté de génie électrique - UDL-SBA", avec_qr=False)[0]
+
+
+def _afficher_page_hors_ligne() -> None:
+    """Ouvre directement la page « hors connexion » dans le navigateur (sans téléchargement)."""
+    st.markdown("<style>[data-testid='stSidebar'],[data-testid='stHeader'],footer{display:none!important}"
+                ".block-container{padding:0!important;max-width:100%!important}"
+                "iframe{height:100dvh!important;border:0}</style>", unsafe_allow_html=True)
+    if not FICHIER_SV_PUBLIE.exists():
+        st.warning("Aucun planning n'est encore publié. Contactez l'administration.")
+        return
+    try:
+        html = _html_hl_depuis(FICHIER_SV_PUBLIE.read_bytes(), FICHIER_ET_PUBLIE.read_bytes() if FICHIER_ET_PUBLIE.exists() else None)
+    except Exception as exc:
+        st.error(f"Page indisponible : {exc}")
+        return
+    components.html(html, height=900, scrolling=True)
 
 
 STATIC_DIR = APP_DIR / "static"
@@ -1611,11 +1633,11 @@ def _afficher_recherche_surveillant() -> None:
     cfg_qr = _qr_config_lire()
     if cfg_qr.get("hors_ligne"):
         with st.expander("📥 Utiliser sans connexion internet"):
-            st.write("Téléchargez la page hors connexion une fois, enregistrez-la sur votre téléphone : elle fonctionnera ensuite sans internet (étudiants et enseignants).")
+            st.write("Ouvrez la page hors connexion, puis appuyez sur « Enregistrer cette page sur le téléphone » : elle fonctionnera ensuite sans internet (étudiants et enseignants).")
             png_hl = _qr_png(cfg_qr["hors_ligne"])
             if png_hl:
                 st.image(png_hl, width=200)
-            st.markdown(f"[📥 Ouvrir / télécharger la page hors connexion]({cfg_qr['hors_ligne']})")
+            st.markdown(f"[📥 Ouvrir la page hors connexion]({cfg_qr['hors_ligne']})")
     t1, t2 = st.tabs(["🎓 Étudiant", "🧑‍🏫 Surveillant"])
     with t1:
         _ui_etudiant(df)
@@ -1738,10 +1760,6 @@ def _afficher_planning_surveillance() -> None:
                 with st.spinner("Génération en cours…"):
                     liste_et = _et_df(FICHIER_ET_PUBLIE.read_bytes()) if FICHIER_ET_PUBLIE.exists() else None
                     html_hl, zip_qr = _et_exports_hors_ligne(liste_et, _sv_df_plat(data_sv), "Faculté de génie électrique - UDL-SBA")
-                    STATIC_DIR.mkdir(exist_ok=True)
-                    (STATIC_DIR / NOM_HL).write_text(html_hl, encoding="utf-8")
-                    if _assurer_static():
-                        st.warning("Le service de fichiers statiques vient d'être activé : redémarrez l'application une fois.")
                 st.session_state["et_exports"] = (html_hl, zip_qr, 0 if liste_et is None else len(liste_et))
             except Exception as exc:
                 st.error(f"Export impossible : {exc}")
@@ -1752,17 +1770,15 @@ def _afficher_planning_surveillance() -> None:
             if exp[2]:
                 st.download_button("📥 QR codes personnels des étudiants (ZIP)", data=exp[1], file_name="QR_etudiants.zip", mime="application/zip")
         url_app = st.text_input("Adresse publique de l'application", key="sv_url_app", placeholder="https://mon-application.streamlit.app")
-        url_hl_perso = st.text_input("Adresse du fichier hors connexion (facultatif : sinon fichier statique de l'application)", key="sv_url_hl",
+        url_hl_perso = st.text_input("Adresse de la page hors connexion (facultatif : sinon la page intégrée à l'application)", key="sv_url_hl",
                                      placeholder="https://monsite.github.io/mes_examens_hors_ligne.html")
         if url_app.strip():
             base = url_app.strip().rstrip("/")
             liens = [("En ligne", base + "/?mode=recherche")]
             if url_hl_perso.strip():
                 liens.append(("Hors connexion", url_hl_perso.strip()))
-            elif (STATIC_DIR / NOM_HL).exists():
-                liens.append(("Hors connexion", base + "/app/static/" + NOM_HL))
             else:
-                st.info("Préparez d'abord la page hors connexion pour obtenir le second QR code.")
+                liens.append(("Hors connexion", base + "/?mode=hors_ligne"))
             cols_qr = st.columns(len(liens))
             for k, (col, (lab, lien)) in enumerate(zip(cols_qr, liens)):
                 png = _qr_png(lien)
@@ -1796,6 +1812,9 @@ def _afficher_planning_surveillance() -> None:
 
 
 st.markdown(f"""<div class="tv-intro"><h1>📺 {APP_TITLE}</h1><p>Affichage plein écran, défilement automatique et version HTML autonome pour clé USB.</p></div>""", unsafe_allow_html=True)
+if str(st.query_params.get("mode", "")).lower() in ("hors_ligne", "horsligne"):
+    _afficher_page_hors_ligne()
+    st.stop()
 if str(st.query_params.get("mode", "")).lower() == "recherche":
     _afficher_recherche_surveillant()
     st.stop()
