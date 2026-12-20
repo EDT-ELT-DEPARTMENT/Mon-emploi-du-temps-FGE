@@ -722,10 +722,121 @@ def _sv_plage(creneau: Any):
     return None
 
 
+
+SV_NOUV = {
+    "date": "Date", "jour": "Jour", "heure": "Créneau horaire", "creneauhoraire": "Créneau horaire", "horaire": "Créneau horaire",
+    "matiere": "Matière", "promotion": "Promotion", "chargedematiere": "Chargé de matière",
+    "lieu": "Lieu", "role": "Rôle", "statut": "Statut surveillant",
+    "surveillant": "Surveillant", "enseignant": "Surveillant", "nom": "Surveillant", "nomprenom": "Surveillant",
+}
+
+
+def _sv_renommer_feuille(d: pd.DataFrame) -> pd.DataFrame:
+    ren = {}
+    for c in d.columns:
+        canon = SV_NOUV.get(_sv_norm(c))
+        if canon and canon not in ren.values():
+            ren[c] = canon
+    return d.rename(columns=ren)
+
+
+def _sv_est_format_surveillants(xl: "pd.ExcelFile") -> bool:
+    """Nouveau format : une feuille par enseignant avec Date, Heure, Matière, Promotion, Lieu, Rôle, Statut."""
+    for n in xl.sheet_names:
+        try:
+            cols = set(_sv_renommer_feuille(xl.parse(n, dtype=str, nrows=2)).columns)
+        except Exception:
+            continue
+        if {"Date", "Créneau horaire", "Matière", "Promotion", "Lieu"} <= cols and ("Rôle" in cols or "Statut surveillant" in cols):
+            return True
+    return False
+
+
+def _sv_df_surveillants(xl: "pd.ExcelFile") -> pd.DataFrame:
+    """Fusionne les feuilles (une par surveillant) en une ligne par épreuve (date, créneau, matière, promotion).
+    Le nom du surveillant est lu dans la colonne Surveillant si elle existe, sinon dans le nom de la feuille."""
+    parts = []
+    for n in xl.sheet_names:
+        d = _sv_renommer_feuille(xl.parse(n, dtype=str))
+        if not {"Date", "Créneau horaire", "Matière", "Promotion"} <= set(d.columns):
+            continue
+        if "Surveillant" not in d.columns:
+            d["Surveillant"] = n.strip()
+        parts.append(d)
+    if not parts:
+        raise ValueError("aucune feuille de surveillance reconnue (colonnes Date, Heure, Matière, Promotion, Lieu, Rôle, Statut).")
+    df = pd.concat(parts, ignore_index=True)
+    for c in ("Date", "Jour", "Créneau horaire", "Matière", "Promotion", "Chargé de matière", "Lieu", "Rôle", "Statut surveillant", "Surveillant"):
+        if c not in df.columns:
+            df[c] = ""
+        df[c] = df[c].map(_sv_txt)
+    df = df[(df["Promotion"] != "") & (df["Matière"] != "") & (df["Date"] != "") & (df["Créneau horaire"] != "")]
+    df = df.drop_duplicates(["Date", "Créneau horaire", "Matière", "Promotion", "Lieu", "Surveillant"]).reset_index(drop=True)
+    groupes: dict = {}
+    for _, r in df.iterrows():
+        cle = (_sv_info_date(r["Date"])[0], r["Créneau horaire"], _sv_norm(r["Matière"]), _sv_norm(r["Promotion"]))
+        groupes.setdefault(cle, []).append(r)
+    promos_par_matiere: dict = {}
+    for (kd, cr, mat, _p), rs in groupes.items():
+        promos_par_matiere.setdefault((kd, cr, mat), []).append(rs[0]["Promotion"])
+    lignes = []
+    for (kd, cr, mat, pn), rs in groupes.items():
+        r0 = rs[0]
+        charges = []
+        for r in rs:
+            if r["Chargé de matière"] and r["Chargé de matière"] not in charges:
+                charges.append(r["Chargé de matière"])
+        par_lieu: dict = {}
+        for r in rs:
+            lst = par_lieu.setdefault(r["Lieu"], [])
+            p = (r["Surveillant"], r["Rôle"], r["Statut surveillant"])
+            if p[0] and p not in lst:
+                lst.append(p)
+        surv = tuple((lieu, tuple(sorted(pers, key=lambda x: (x[1].casefold(), x[0].casefold()))))
+                     for lieu, pers in sorted(par_lieu.items(), key=lambda kv: _sv_cle_nat(kv[0])))
+        autres = [p for p in promos_par_matiere[(kd, cr, mat)] if _sv_norm(p) != pn]
+        _, jl, _dl = _sv_info_date(r0["Date"])
+        lignes.append({
+            "Promotion": r0["Promotion"], "Matière": r0["Matière"], "Chargé de matière": " / ".join(charges),
+            "Date": r0["Date"], "Jour": r0["Jour"] or jl, "Créneau horaire": cr,
+            "Matière commune avec": ", ".join(autres), "Statut": "", "_surv": surv,
+        })
+    return pd.DataFrame(lignes)
+
+
+def _sv_fmt_surv(survs) -> list:
+    """Lignes d'affichage (lieu, surveillants avec rôle et statut) pour un ou plusieurs groupes."""
+    par: dict = {}
+    for sv in survs or []:
+        for lieu, pers in (sv or ()):
+            lst = par.setdefault(lieu, [])
+            for p in pers:
+                if p not in lst:
+                    lst.append(p)
+    if not par:
+        return []
+    lieux = [l for l in par if l]
+    multi = len(lieux) > 1
+    lignes = []
+    for lieu, pers in par.items():
+        for nom, role, statut in pers:
+            det = " · ".join(x for x in (role.split("-")[0].strip(), statut) if x)
+            t = f"{nom} ({det})" if det else nom
+            lignes.append("• " + (f"{lieu} : " if multi and lieu else "") + t)
+    res = []
+    if lieux:
+        res.append(("Lieux" if multi else "Lieu", " / ".join(lieux)))
+    if lignes:
+        res.append(("Surveillants", "\n".join(lignes)))
+    return res
+
+
 def _sv_df_depuis_excel(data: bytes) -> pd.DataFrame:
     """Lit le classeur de programmation des examens (feuille « Planning global » si présente,
     sinon concaténation des feuilles par promotion)."""
     xl = pd.ExcelFile(io.BytesIO(data))
+    if _sv_est_format_surveillants(xl):
+        return _sv_df_surveillants(xl)
     choix = next((n for n in xl.sheet_names if _sv_norm(n) == "planningglobal"), None)
     if choix:
         df = xl.parse(choix, dtype=str)
@@ -796,6 +907,7 @@ def _sv_grille(df: pd.DataFrame, promos_sel: list[str], portee: str = "tout", pr
             rows = [("Chargé de matière", r["Chargé de matière"] or "Non renseigné")]
             if est_commune(r):
                 rows.append(("Matière commune avec", ", ".join(_sv_communes(r["Matière commune avec"]))))
+            rows += _sv_fmt_surv([r.get("_surv")])
             cells.setdefault(cle, []).append({"titre": r["Matière"], "lignes": rows})
         for lst in cells.values():
             lst.sort(key=lambda b: b["titre"].casefold())
@@ -827,6 +939,7 @@ def _sv_grille(df: pd.DataFrame, promos_sel: list[str], portee: str = "tout", pr
             for membres in amas.values():
                 promos_b = sorted({m["Promotion"] for m in membres}
                                   | {x for m in membres for x in _sv_communes(m["Matière commune avec"])}, key=_sv_cle_nat)
+                extras = _sv_fmt_surv([m.get("_surv") for m in membres])
                 matieres, charges = [], []
                 for m in membres:
                     if m["Matière"] not in matieres:
@@ -834,13 +947,13 @@ def _sv_grille(df: pd.DataFrame, promos_sel: list[str], portee: str = "tout", pr
                     ch = m["Chargé de matière"] or "Non renseigné"
                     if ch not in charges:
                         charges.append(ch)
-                blocs.append((cle_date, creneau, promos_b, matieres, charges))
+                blocs.append((cle_date, creneau, promos_b, matieres, charges, extras))
         ordre = {p: i for i, p in enumerate(sorted({" / ".join(b[2]) for b in blocs}, key=_sv_cle_nat))}
-        for cle_date, creneau, promos_b, matieres, charges in blocs:
+        for cle_date, creneau, promos_b, matieres, charges, extras in blocs:
             promos_txt = " / ".join(promos_b)
             titre_bloc = f"{' / '.join(matieres)} ({promos_txt})"
             cells.setdefault((cle_date, creneau), []).append({
-                "titre": titre_bloc, "lignes": [("Chargé de matière", " / ".join(charges))], "_promos": promos_txt})
+                "titre": titre_bloc, "lignes": [("Chargé de matière", " / ".join(charges))] + extras, "_promos": promos_txt})
             couleurs[titre_bloc] = SV_PALETTE[ordre[promos_txt] % len(SV_PALETTE)]
         for lst in cells.values():
             lst.sort(key=lambda b: (_sv_cle_nat(b["_promos"]), b["titre"].casefold()))
@@ -1000,7 +1113,7 @@ function render(){
     days.forEach(d=>{
       const bl=g.cells[d[0]+'|'+s]||[];
       if(!bl.length){h+='<td class="e"></td>';return;}
-      h+='<td class="c">'+bl.map(b=>'<div class="blk" style="background:'+b.c[0]+';border-left:6px solid '+b.c[1]+'"><div class="bt" style="color:'+b.c[1]+'">'+esc(b.t)+'</div>'+b.l.map(x=>'<div class="bl"><span>'+esc(x[0])+' :</span> <b>'+esc(x[1])+'</b></div>').join('')+'</div>').join('')+'</td>';
+      h+='<td class="c">'+bl.map(b=>'<div class="blk" style="background:'+b.c[0]+';border-left:6px solid '+b.c[1]+'"><div class="bt" style="color:'+b.c[1]+'">'+esc(b.t)+'</div>'+b.l.map(x=>'<div class="bl"><span>'+esc(x[0])+' :</span> <b>'+esc(x[1]).replace(/\n/g,'<br>')+'</b></div>').join('')+'</div>').join('')+'</td>';
     });
     h+='</tr>';
   });
