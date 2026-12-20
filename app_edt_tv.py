@@ -727,7 +727,7 @@ SV_NOUV = {
     "date": "Date", "jour": "Jour", "heure": "Créneau horaire", "heures": "Créneau horaire", "creneau": "Créneau horaire", "creneauhoraire": "Créneau horaire", "horaire": "Créneau horaire",
     "matiere": "Matière", "promotion": "Promotion", "chargedematiere": "Chargé de matière",
     "lieu": "Lieu", "salle": "Lieu", "local": "Lieu", "role": "Rôle", "fonction": "Rôle", "statut": "Statut surveillant",
-    "surveillant": "Surveillant", "enseignant": "Surveillant", "nom": "Surveillant", "nomprenom": "Surveillant",
+    "matricule": "Matricule", "surveillant": "Surveillant", "enseignant": "Surveillant", "nom": "Surveillant", "nomprenom": "Surveillant",
 }
 
 
@@ -1025,6 +1025,7 @@ input[type=range]{width:120px} input[type=checkbox]{width:17px;height:17px;accen
 table.g{--fs:clamp(15px,1.2vw,27px);border-collapse:collapse;width:100%;table-layout:fixed;font-family:Arial,Helvetica,sans-serif;background:#fff}
 table.g.big{--fs:clamp(20px,1.7vw,40px)} .plabel{color:#fde68a;font-size:.7em} #goto,#dayPick{max-width:380px} #dayWrap[hidden]{display:none}
 body.kiosk .tools,body.kiosk .progress{display:none}
+.qrbox{display:flex;flex-direction:column;align-items:center;gap:3px;margin-left:auto;margin-right:18px;background:#fff;color:#0f172a;padding:6px;border-radius:8px;font-size:12px;font-weight:800;text-align:center} .qrbox[hidden]{display:none} .qrbox img{width:clamp(80px,7vw,130px);height:auto}
 table.g.mid{--fs:clamp(14px,1.02vw,23px)} table.g.dense{--fs:clamp(12px,.8vw,19px)}
 table.g thead th{position:sticky;top:0;z-index:3;box-shadow:0 -12px 0 #07111f}
 table.g th{background:#1e3a8a;color:#fff;padding:12px 8px;border:1px solid #1e3a8a;text-align:center;font-size:clamp(17px,1.35vw,30px)}
@@ -1039,7 +1040,7 @@ table.g td.e{border:1px solid #cbd5e1;background:#f8fafc}
 @media(max-width:800px){.top{flex-direction:column;align-items:flex-start} table.g{table-layout:auto;min-width:900px}}
 </style></head>
 <body>
-<header class="top"><div class="brand"><h1>__TITLE__</h1><p id="subtitle">__SUBTITLE__</p></div><div class="clock"><span id="clock">--:--:--</span><small id="date"></small></div></header>
+<header class="top"><div class="brand"><h1>__TITLE__</h1><p id="subtitle">__SUBTITLE__</p></div><div class="qrbox" id="qrbox" hidden><img id="qrImg" alt="QR code"><span>Scannez : mes examens</span></div><div class="clock"><span id="clock">--:--:--</span><small id="date"></small></div></header>
 <div class="tools">
   <button id="prevBtn" type="button" title="Promotion précédente">◀</button>
   <button id="pauseBtn" type="button">⏸ Pause</button>
@@ -1189,20 +1190,251 @@ function peekTools(){if(!document.fullscreenElement)return;setKiosk(false);clear
 document.addEventListener('fullscreenchange',()=>{clearTimeout(kioskTimer);setKiosk(!!document.fullscreenElement);});
 document.addEventListener('mousemove',peekTools);document.addEventListener('touchstart',peekTools);
 document.addEventListener('keydown',e=>{if(e.key==='h'||e.key==='H')setKiosk(!document.body.classList.contains('kiosk'));});
+if(OPTS.qr){$('qrImg').src=OPTS.qr;$('qrbox').hidden=false;}
 fillViews(); fillDayPick(); syncDayWrap(); setInterval(tick,1000); tick(); render(); requestAnimationFrame(frame);
 </script></body></html>"""
 
 
-def _page_html_surveillance(grilles: dict, title: str, subtitle: str, *, duree: int = 15, portee: str = "tout", periode: str = "all", vitesse: int = 30,
+def _page_html_surveillance(grilles: dict, title: str, subtitle: str, *, duree: int = 15, portee: str = "tout", periode: str = "all", vitesse: int = 30, qr: str = "",
                             avec_globale: bool = False, masquer_vides: bool = False,
                             publications: list[dict] | None = None) -> str:
-    opts = {"dur": int(duree), "portee": portee, "period": periode, "speed": int(vitesse), "withGlobal": bool(avec_globale), "hideEmpty": bool(masquer_vides)}
+    opts = {"dur": int(duree), "portee": portee, "period": periode, "speed": int(vitesse), "qr": qr, "withGlobal": bool(avec_globale), "hideEmpty": bool(masquer_vides)}
     return (SV_HTML
             .replace("__TITLE__", htmlmod.escape(title))
             .replace("__SUBTITLE__", htmlmod.escape(subtitle))
             .replace("__GRIDS__", json.dumps(grilles, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/"))
             .replace("__NEWS__", _json_safe(_publications_pour_html(publications or [])))
             .replace("__OPTS__", json.dumps(opts)))
+
+
+
+FICHIER_SV_PUBLIE = APP_DIR / "donnees_surveillance_publiees.xlsx"
+
+
+@st.cache_data(show_spinner=False)
+def _sv_df_plat(data: bytes) -> pd.DataFrame:
+    """Une ligne par surveillant et par épreuve (pour la recherche personnelle)."""
+    xl = pd.ExcelFile(io.BytesIO(data))
+    parts = []
+    for n in xl.sheet_names:
+        d = _sv_lire_feuille(xl, n)
+        if d is None:
+            continue
+        if "Surveillant" not in d.columns:
+            d["Surveillant"] = n.strip()
+        parts.append(d)
+    if not parts:
+        raise ValueError("aucune feuille de surveillance reconnue.")
+    df = pd.concat(parts, ignore_index=True)
+    for c in ("Date", "Jour", "Créneau horaire", "Matière", "Promotion", "Chargé de matière", "Lieu", "Rôle",
+              "Statut surveillant", "Surveillant", "Matricule"):
+        if c not in df.columns:
+            df[c] = ""
+        df[c] = df[c].map(_sv_txt)
+    df = df[(df["Surveillant"] != "") & (df["Matière"] != "") & (df["Date"] != "")].copy()
+    infos = df["Date"].map(_sv_info_date)
+    df["_cle"] = infos.map(lambda x: x[0])
+    df["Date"] = [x[2] or d for x, d in zip(infos, df["Date"])]
+    df["Jour"] = [j or x[1] for j, x in zip(df["Jour"], infos)]
+    df["_h"] = df["Créneau horaire"].map(lambda c: (_sv_plage(c) or (9999, 9999))[0])
+    df["_nom"] = df["Surveillant"].map(_sv_norm)
+    df["_mat"] = df["Matricule"].map(_sv_norm)
+    df = df.drop_duplicates(["Surveillant", "_cle", "Créneau horaire", "Matière", "Promotion", "Lieu"])
+    return df.sort_values(["_cle", "_h", "Matière"]).reset_index(drop=True)
+
+
+def _sv_rechercher(df: pd.DataFrame, requete: str, jour_cle: str = "", lieu: str = "") -> pd.DataFrame:
+    """Nom (mots dans n'importe quel ordre, sans accents ni casse) ou matricule exact."""
+    mots = [m for m in re.split(r"\s+", _sans_accents(requete).strip()) if m]
+    q_mat = _sv_norm(requete)
+    if not mots:
+        return df.iloc[0:0]
+    noms_sans = df["Surveillant"].map(_sans_accents)
+    ok = pd.Series(True, index=df.index)
+    for m in mots:
+        ok &= noms_sans.str.contains(re.escape(m), regex=True)
+    ok |= (df["_mat"] == q_mat) & (q_mat != "")
+    res = df[ok]
+    if jour_cle:
+        res = res[res["_cle"] == jour_cle]
+    if lieu:
+        res = res[res["Lieu"] == lieu]
+    return res
+
+
+def _sv_publier_donnees(data: bytes) -> None:
+    """Copie le fichier courant pour que la page QR (sur téléphone) puisse l'utiliser."""
+    try:
+        if _sv_est_format_surveillants(pd.ExcelFile(io.BytesIO(data))):
+            if not FICHIER_SV_PUBLIE.exists() or FICHIER_SV_PUBLIE.read_bytes() != data:
+                FICHIER_SV_PUBLIE.write_bytes(data)
+    except Exception:
+        pass
+
+
+def _qr_png(url: str):
+    try:
+        import qrcode
+    except ImportError:
+        return None
+    buf = io.BytesIO()
+    qrcode.make(url, box_size=8, border=2).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+FICHIER_ET_PUBLIE = APP_DIR / "donnees_etudiants_publiees.xlsx"
+ET_ALIAS = {
+    "matricule": "Matricule", "nmatricule": "Matricule", "numerodematricule": "Matricule",
+    "nom": "Nom", "nomprenom": "Nom", "nometprenom": "Nom", "etudiant": "Nom", "prenom": "Prénom",
+    "promotion": "Promotion", "niveau": "Promotion", "groupe": "Groupe", "section": "Section",
+    "lieu": "Lieu", "salle": "Lieu", "amphi": "Lieu",
+}
+
+
+@st.cache_data(show_spinner=False)
+def _et_df(data: bytes) -> pd.DataFrame:
+    """Liste des étudiants : Matricule + Promotion (Nom, Prénom, Groupe, Lieu facultatifs). Toutes feuilles."""
+    xl = pd.ExcelFile(io.BytesIO(data))
+    parts = []
+    for n in xl.sheet_names:
+        brut = xl.parse(n, dtype=str, header=None)
+        for i in range(min(25, len(brut))):
+            cols = [ET_ALIAS.get(_sv_norm(v)) for v in brut.iloc[i].tolist()]
+            if "Matricule" in cols and "Promotion" in cols:
+                noms, vus = [], set()
+                for c in cols:
+                    c = c if (c and c not in vus) else "_x" + str(len(noms))
+                    vus.add(c)
+                    noms.append(c)
+                d = brut.iloc[i + 1:].copy()
+                d.columns = noms
+                parts.append(d)
+                break
+    if not parts:
+        raise ValueError("colonnes Matricule et Promotion introuvables.")
+    df = pd.concat(parts, ignore_index=True)
+    for c in ("Matricule", "Nom", "Prénom", "Promotion", "Groupe", "Section", "Lieu"):
+        if c not in df.columns:
+            df[c] = ""
+        df[c] = df[c].map(_sv_txt)
+    df["Matricule"] = df["Matricule"].str.replace(r"\.0$", "", regex=True)
+    df["_mat"] = df["Matricule"].map(_sv_norm)
+    return df[df["_mat"] != ""].drop_duplicates("_mat").reset_index(drop=True)
+
+
+def _et_examens(df: pd.DataFrame, promotion: str) -> pd.DataFrame:
+    """Examens d'une promotion : une ligne par (date, créneau, matière) avec tous les lieux."""
+    d = df[df["Promotion"].map(_sv_norm) == _sv_norm(promotion)]
+    if d.empty:
+        return d
+    lignes = []
+    for (cle, h, cr, mat), g in d.groupby(["_cle", "_h", "Créneau horaire", "Matière"], sort=True):
+        lignes.append({"_cle": cle, "Jour": g["Jour"].iloc[0], "Date": g["Date"].iloc[0], "Créneau horaire": cr, "Matière": mat,
+                       "Chargé de matière": " / ".join(dict.fromkeys(x for x in g["Chargé de matière"] if x)),
+                       "Lieux": sorted({x for x in g["Lieu"] if x}, key=_sv_cle_nat)})
+    return pd.DataFrame(lignes)
+
+
+def _carte_examen(r, lieu_perso: str = "") -> None:
+    with st.container(border=True):
+        st.markdown(f"**📅 {r['Jour']} {r['Date']} — 🕒 {r['Créneau horaire']}**")
+        st.markdown(f"**📘 {r['Matière']}**")
+        lieux = lieu_perso or " / ".join(r["Lieux"]) or "Lieu non encore affecté"
+        st.markdown(f"**📍 {lieux}**")
+        if r["Chargé de matière"]:
+            st.caption(f"Chargé de matière : {r['Chargé de matière']}")
+
+
+def _ui_etudiant(df: pd.DataFrame) -> None:
+    liste = None
+    if FICHIER_ET_PUBLIE.exists():
+        try:
+            liste = _et_df(FICHIER_ET_PUBLIE.read_bytes())
+        except Exception as exc:
+            st.error(f"Liste des étudiants illisible : {exc}")
+    if liste is not None:
+        with st.form("et_recherche"):
+            mat = st.text_input("Votre matricule", placeholder="Ex. 202031012345")
+            go = st.form_submit_button("Voir mes examens", type="primary", use_container_width=True)
+        if not (go or mat.strip()):
+            return
+        trouve = liste[liste["_mat"] == _sv_norm(mat)]
+        if trouve.empty:
+            st.warning("Matricule introuvable. Vérifiez la saisie ou voyez l'administration.")
+            return
+        e = trouve.iloc[0]
+        promo = e["Promotion"]
+        st.success(f"👤 {(e['Nom'] + ' ' + e['Prénom']).strip() or e['Matricule']} · 🎓 {promo}"
+                   + (f" · Groupe {e['Groupe']}" if e["Groupe"] else ""))
+        lieu_perso = e["Lieu"]
+    else:
+        promos = sorted({p for p in df["Promotion"] if p}, key=_sv_cle_nat)
+        promo = st.selectbox("Votre promotion", promos)
+        lieu_perso = ""
+    ex = _et_examens(df, promo)
+    if ex.empty:
+        st.warning(f"Aucun examen trouvé pour la promotion « {promo} ».")
+        return
+    st.subheader(f"📋 {len(ex)} examen(s)")
+    for _, r in ex.iterrows():
+        _carte_examen(r, lieu_perso)
+
+
+def _afficher_recherche_surveillant() -> None:
+    """Page ouverte par le QR code : étudiant (matricule) ou surveillant (nom)."""
+    st.markdown("<style>[data-testid='stSidebar'],[data-testid='stHeader'],footer{display:none!important}"
+                ".block-container{max-width:760px}</style>", unsafe_allow_html=True)
+    st.title("🔎 Mes examens")
+    if not FICHIER_SV_PUBLIE.exists():
+        st.warning("Aucun planning n'est encore publié. Contactez l'administration.")
+        return
+    try:
+        df = _sv_df_plat(FICHIER_SV_PUBLIE.read_bytes())
+    except Exception as exc:
+        st.error(f"Planning illisible : {exc}")
+        return
+    t1, t2 = st.tabs(["🎓 Étudiant", "🧑‍🏫 Surveillant"])
+    with t1:
+        _ui_etudiant(df)
+    with t2:
+        _ui_surveillant(df)
+
+
+def _ui_surveillant(df: pd.DataFrame) -> None:
+    jours = {r["_cle"]: f"{r['Jour']} {r['Date']}" for _, r in df.drop_duplicates("_cle").iterrows()}
+    with st.form("sv_recherche"):
+        q = st.text_input("Votre nom ou matricule", placeholder="Ex. BENSENADA ou 123456")
+        c1, c2 = st.columns(2)
+        jour_cle = c1.selectbox("Jour de l'examen (facultatif)", [""] + list(jours), format_func=lambda k: jours.get(k, "Tous les jours"))
+        lieu = c2.selectbox("Lieu (facultatif)", [""] + sorted({l for l in df["Lieu"] if l}, key=_sv_cle_nat),
+                            format_func=lambda x: x or "Tous les lieux")
+        go = st.form_submit_button("Rechercher", type="primary", use_container_width=True)
+    if not (go or q.strip()):
+        return
+    if not q.strip():
+        st.info("Saisissez votre nom ou votre matricule.")
+        return
+    res = _sv_rechercher(df, q, jour_cle, lieu)
+    if res.empty:
+        st.warning("Aucune surveillance trouvée. Vérifiez l'orthographe, ou retirez le jour / le lieu.")
+        return
+    for nom, g in res.groupby("Surveillant", sort=True):
+        st.subheader(f"👤 {nom}")
+        st.caption(f"{len(g)} surveillance(s)")
+        for _, r in g.iterrows():
+            collegues = df[(df["_cle"] == r["_cle"]) & (df["Créneau horaire"] == r["Créneau horaire"]) & (df["Lieu"] == r["Lieu"])
+                           & (df["Matière"] == r["Matière"]) & (df["Surveillant"] != nom)]
+            role = " · ".join(x for x in (r["Rôle"].split("-")[0].strip(), r["Statut surveillant"]) if x)
+            with st.container(border=True):
+                st.markdown(f"**📅 {r['Jour']} {r['Date']} — 🕒 {r['Créneau horaire']}**")
+                st.markdown(f"**📍 {r['Lieu'] or 'Lieu non renseigné'}**")
+                st.write(f"📘 {r['Matière']} · 🎓 {r['Promotion']}")
+                if r["Chargé de matière"]:
+                    st.write(f"👨‍🏫 Chargé de matière : {r['Chargé de matière']}")
+                if role:
+                    st.write(f"🛡️ Rôle : {role}")
+                if len(collegues):
+                    st.caption("Avec : " + " ; ".join(f"{c['Surveillant']} ({c['Rôle'].split('-')[0].strip()})" for _, c in collegues.iterrows()))
 
 
 def _afficher_planning_surveillance() -> None:
@@ -1265,10 +1497,35 @@ def _afficher_planning_surveillance() -> None:
     if not grilles.get(portee):
         st.warning("Aucune épreuve ne correspond à ces choix.")
         return
+    _sv_publier_donnees(data_sv)
+    qr_uri = ""
+    with st.expander("📱 QR code « Mes examens » (étudiants et surveillants)"):
+        fic_et = st.file_uploader("🎓 Liste des étudiants (.xlsx : Matricule, Nom, Prénom, Promotion, [Groupe], [Lieu])", type=["xlsx"], key="et_upload")
+        if fic_et is not None:
+            try:
+                n_et = len(_et_df(fic_et.getvalue()))
+                FICHIER_ET_PUBLIE.write_bytes(fic_et.getvalue())
+                st.success(f"{n_et} étudiants publiés.")
+            except Exception as exc:
+                st.error(f"Fichier illisible : {exc}")
+        elif FICHIER_ET_PUBLIE.exists():
+            st.caption("Une liste d'étudiants est déjà publiée.")
+        url_app = st.text_input("Adresse publique de l'application", key="sv_url_app", placeholder="https://mon-application.streamlit.app")
+        if url_app.strip():
+            lien = url_app.strip().rstrip("/") + "/?mode=recherche"
+            png = _qr_png(lien)
+            if png is None:
+                st.error("Ajoutez « qrcode[pil] » à requirements.txt pour générer le QR code.")
+            else:
+                st.image(png, width=220, caption=lien)
+                st.download_button("📥 Télécharger le QR code (PNG)", data=png, file_name="QR_recherche_surveillance.png", mime="image/png")
+                if st.checkbox("Afficher ce QR code sur l'écran TV", value=True, key="sv_qr_tv"):
+                    qr_uri = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        st.caption("Le scan ouvre une page mobile : l'étudiant saisit son matricule et voit tous ses examens (jour, heure, lieu). Onglet Surveillant : recherche par nom.")
     publications_sv = [p for p in _charger_publications() if _publication_en_cours(p)]
     titre = "Planning de surveillance des examens — Faculté de génie électrique - UDL-SBA"
     sous = f"{len(promos_sel)} promotion(s) · défilement automatique"
-    tv = _page_html_surveillance(grilles, titre, sous, duree=duree, portee=portee, periode=periode, vitesse=vitesse, avec_globale=avec_globale,
+    tv = _page_html_surveillance(grilles, titre, sous, duree=duree, portee=portee, periode=periode, vitesse=vitesse, qr=qr_uri, avec_globale=avec_globale,
                                  masquer_vides=masquer_vides, publications=publications_sv)
     st.subheader("📺 Aperçu de l'affichage TV")
     components.html(tv, height=760, scrolling=False)
@@ -1283,6 +1540,9 @@ def _afficher_planning_surveillance() -> None:
 
 
 st.markdown(f"""<div class="tv-intro"><h1>📺 {APP_TITLE}</h1><p>Affichage plein écran, défilement automatique et version HTML autonome pour clé USB.</p></div>""", unsafe_allow_html=True)
+if str(st.query_params.get("mode", "")).lower() == "recherche":
+    _afficher_recherche_surveillant()
+    st.stop()
 type_affichage = st.radio(
     "🔀 Type d'affichage",
     ["📖 Emploi du temps", "📅 Planning de surveillance (examens)"],
