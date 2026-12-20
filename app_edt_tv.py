@@ -891,6 +891,7 @@ input[type=range]{width:120px} input[type=checkbox]{width:17px;height:17px;accen
 #board{position:relative;flex:1;overflow:auto;padding:0 18px 30px;scrollbar-color:#38bdf8 #0f172a;scrollbar-width:thin}
 .ptitle{font-size:clamp(24px,2vw,42px);font-weight:900;color:#7dd3fc;margin:0;padding:14px 0 10px 2px}
 table.g{--fs:clamp(15px,1.2vw,27px);border-collapse:collapse;width:100%;table-layout:fixed;font-family:Arial,Helvetica,sans-serif;background:#fff}
+table.g.big{--fs:clamp(20px,1.7vw,40px)} .plabel{color:#fde68a;font-size:.7em} #goto{max-width:380px}
 table.g.mid{--fs:clamp(14px,1.02vw,23px)} table.g.dense{--fs:clamp(12px,.8vw,19px)}
 table.g thead th{position:sticky;top:0;z-index:3;box-shadow:0 -12px 0 #07111f}
 table.g th{background:#1e3a8a;color:#fff;padding:12px 8px;border:1px solid #1e3a8a;text-align:center;font-size:clamp(17px,1.35vw,30px)}
@@ -913,7 +914,10 @@ table.g td.e{border:1px solid #cbd5e1;background:#f8fafc}
   <button id="fsBtn" type="button">⛶ Plein écran</button>
   <label>Affichage <select id="view"></select></label>
   <label>Matières <select id="portee"><option value="tout">Toutes (propres + communes)</option><option value="propres">Propres uniquement</option><option value="communes">Communes uniquement</option></select></label>
-  <label>Durée par promotion <input id="dur" type="range" min="5" max="90" step="5"><b id="durv"></b> s</label>
+  <label>Période <select id="period"><option value="all">Toute la durée (début → fin)</option><option value="week">Par semaine</option><option value="day">Par jour</option></select></label>
+  <label>Aller à <select id="goto"></select></label>
+  <label>Vitesse <input id="speed" type="range" min="10" max="150" step="5"><b id="speedv"></b> px/s</label>
+  <label>Pause par page <input id="dur" type="range" min="5" max="90" step="5"><b id="durv"></b> s</label>
   <label><input id="withGlobal" type="checkbox"> Inclure la grille globale</label>
   <label><input id="hideEmpty" type="checkbox"> Masquer jours/horaires vides</label>
   <span class="status" id="status"></span>
@@ -929,9 +933,7 @@ table.g td.e{border:1px solid #cbd5e1;background:#f8fafc}
 const GRIDS=__GRIDS__;
 const NEWS=__NEWS__;
 const OPTS=__OPTS__;
-let portee=OPTS.portee, mode='auto', idx=0, elapsed=0, paused=false, last=0, dur=OPTS.dur, pageDur=OPTS.dur;
-const SCROLL_PX_S=45;
-function computeDur(){const max=Math.max(0,board.scrollHeight-board.clientHeight);pageDur=dur+(max>4?max/SCROLL_PX_S:0);}
+let portee=OPTS.portee, mode='auto', idx=0, elapsed=0, hold=0, phase='top', pos=0, paused=false, last=0, dur=OPTS.dur, speed=OPTS.speed||30;
 const board=document.getElementById('board'), statusEl=document.getElementById('status'), bar=document.getElementById('bar');
 const $=id=>document.getElementById(id);
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
@@ -944,23 +946,45 @@ function fillViews(){
   names.forEach(n=>add(n,(n==='Grille globale'?'🌐 ':'🎓 ')+n));
   sel.value=[...sel.options].some(o=>o.value===prev)?prev:'auto'; mode=sel.value;
 }
-function pages(){
+function pageList(){
   const list=GRIDS[portee]||[];
   if(mode==='auto'){return list.filter(g=>!g.global||$('withGlobal').checked);}
   return list.filter(g=>g.name===mode);
 }
+function weekKey(k){
+  const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(k); if(!m)return k;
+  const d=new Date(+m[1],+m[2]-1,+m[3]); d.setDate(d.getDate()-d.getDay()); return String(d.getTime());
+}
+function pages(){
+  const hide=$('hideEmpty').checked, per=$('period').value, out=[];
+  pageList().forEach(g=>{
+    let days=g.days;
+    if(hide)days=days.filter(d=>g.slots.some(s=>(g.cells[d[0]+'|'+s]||[]).length));
+    if(!days.length)return;
+    if(per==='day'){days.forEach(d=>out.push({g,days:[d],label:d[1]+' '+d[2]}));}
+    else if(per==='week'){
+      const grp=new Map();
+      days.forEach(d=>{const k=weekKey(d[0]);if(!grp.has(k))grp.set(k,[]);grp.get(k).push(d);});
+      [...grp.values()].forEach(ds=>out.push({g,days:ds,label:'Semaine du '+ds[0][2]+' au '+ds[ds.length-1][2]}));
+    }else{out.push({g,days,label:'Toute la période · '+days[0][2]+' → '+days[days.length-1][2]});}
+  });
+  return out;
+}
+function fillGoto(list){
+  const sel=$('goto'); sel.innerHTML='';
+  list.forEach((p,i)=>{const o=document.createElement('option');o.value=i;o.textContent=(i+1)+'. '+p.g.name+' · '+p.label;sel.appendChild(o);});
+  sel.value=idx;
+}
+function resetScroll(){board.scrollTop=0;pos=0;phase='top';hold=0;elapsed=0;}
 function render(){
   const list=pages();
-  if(!list.length){board.innerHTML='<div class="empty">Aucune épreuve à afficher avec ces choix.</div>';statusEl.textContent='';$('subtitle').textContent='';return;}
+  if(!list.length){board.innerHTML='<div class="empty">Aucune épreuve à afficher avec ces choix.</div>';statusEl.textContent='';$('subtitle').textContent='';$('goto').innerHTML='';return;}
   idx=((idx%list.length)+list.length)%list.length;
-  const g=list[idx], hide=$('hideEmpty').checked;
-  let days=g.days, slotIdx=g.slots.map((s,i)=>i);
-  if(hide){
-    days=g.days.filter(d=>g.slots.some(s=>(g.cells[d[0]+'|'+s]||[]).length));
-    slotIdx=slotIdx.filter(i=>g.days.some(d=>(g.cells[d[0]+'|'+g.slots[i]]||[]).length));
-  }
-  const cls=days.length>=9?' dense':(days.length>=6?' mid':'');
-  let h='<h2 class="ptitle">'+esc(g.title)+'</h2><table class="g'+cls+'"><thead><tr><th style="width:11%">Horaire</th>'+days.map(d=>'<th>'+esc(d[1])+'<small>'+esc(d[2])+'</small></th>').join('')+'</tr></thead><tbody>';
+  const p=list[idx], g=p.g, hide=$('hideEmpty').checked, days=p.days;
+  let slotIdx=g.slots.map((s,i)=>i);
+  if(hide)slotIdx=slotIdx.filter(i=>days.some(d=>(g.cells[d[0]+'|'+g.slots[i]]||[]).length));
+  const cls=days.length>=9?' dense':(days.length>=6?' mid':(days.length<=2?' big':''));
+  let h='<h2 class="ptitle">'+esc(g.title)+' <span class="plabel">— '+esc(p.label)+'</span></h2><table class="g'+cls+'"><thead><tr><th style="width:11%">Horaire</th>'+days.map(d=>'<th>'+esc(d[1])+'<small>'+esc(d[2])+'</small></th>').join('')+'</tr></thead><tbody>';
   slotIdx.forEach(i=>{
     const s=g.slots[i], col=g.slotColors[i];
     h+='<tr><td class="h" style="background:'+col[0]+';color:'+col[1]+'">'+esc(s)+'</td>';
@@ -972,31 +996,38 @@ function render(){
     h+='</tr>';
   });
   h+='</tbody></table>';
-  board.innerHTML=h; board.scrollTop=0; computeDur();
-  $('subtitle').textContent=g.title+(mode==='auto'?' · '+(idx+1)+' / '+list.length:'');
-  statusEl.textContent=(mode==='auto'?'Défilement automatique · ':'')+(idx+1)+' / '+list.length;
+  board.innerHTML=h; resetScroll(); fillGoto(list);
+  $('subtitle').textContent=g.name+' · '+p.label;
+  statusEl.textContent=(idx+1)+' / '+list.length+' · '+p.label;
 }
-function go(delta){idx+=delta;elapsed=0;render();}
+function go(delta){idx+=delta;render();}
+function advance(){const list=pages();if(list.length>1){idx++;render();}else{resetScroll();}}
 function frame(ts){
   if(!last)last=ts; const dt=Math.min(100,ts-last)/1000; last=ts;
+  const max=board.scrollHeight-board.clientHeight; let ratio=0;
   if(!paused){
-    elapsed+=dt;
-    const list=pages();
-    if(mode==='auto'&&list.length>1&&elapsed>=pageDur){idx++;elapsed=0;render();}
-    else if(elapsed>=pageDur){elapsed=0;}
-    const max=board.scrollHeight-board.clientHeight;
-    if(max>4){board.scrollTop=Math.min(1,Math.max(0,(elapsed-2)/Math.max(1,pageDur-4)))*max;}
+    if(max>4){
+      if(phase==='top'){hold+=dt;if(hold>=3){phase='scroll';hold=0;pos=board.scrollTop;}}
+      else if(phase==='scroll'){
+        if(Math.abs(board.scrollTop-pos)>3)pos=board.scrollTop;
+        pos=Math.min(max,pos+speed*dt); board.scrollTop=pos;
+        if(pos>=max-1){phase='end';hold=0;}
+      }else{hold+=dt;if(hold>=4)advance();}
+    }else{elapsed+=dt;if(elapsed>=dur)advance();}
   }
-  bar.style.width=Math.min(100,elapsed/pageDur*100)+'%';
+  ratio=max>4?(phase==='end'?1:pos/max):elapsed/dur;
+  bar.style.width=Math.min(100,ratio*100)+'%';
   requestAnimationFrame(frame);
 }
 function tick(){const n=new Date();$('clock').textContent=n.toLocaleTimeString('fr-FR');$('date').textContent=n.toLocaleDateString('fr-FR',{weekday:'long',year:'numeric',month:'long',day:'numeric'});}
-$('portee').value=portee; $('dur').value=dur; $('durv').textContent=dur; $('withGlobal').checked=OPTS.withGlobal; $('hideEmpty').checked=OPTS.hideEmpty;
-$('view').addEventListener('change',()=>{mode=$('view').value;idx=0;elapsed=0;render();});
-$('portee').addEventListener('change',()=>{portee=$('portee').value;idx=0;elapsed=0;render();});
-$('dur').addEventListener('input',()=>{dur=Number($('dur').value);$('durv').textContent=dur;computeDur();});
-window.addEventListener('resize',computeDur);
-$('withGlobal').addEventListener('change',()=>{idx=0;elapsed=0;render();});
+$('portee').value=portee; $('dur').value=dur; $('durv').textContent=dur; $('speed').value=speed; $('speedv').textContent=speed; $('period').value=OPTS.period||'all'; $('withGlobal').checked=OPTS.withGlobal; $('hideEmpty').checked=OPTS.hideEmpty;
+$('view').addEventListener('change',()=>{mode=$('view').value;idx=0;render();});
+$('portee').addEventListener('change',()=>{portee=$('portee').value;idx=0;render();});
+$('period').addEventListener('change',()=>{idx=0;render();});
+$('goto').addEventListener('change',()=>{idx=Number($('goto').value);render();});
+$('dur').addEventListener('input',()=>{dur=Number($('dur').value);$('durv').textContent=dur;});
+$('speed').addEventListener('input',()=>{speed=Number($('speed').value);$('speedv').textContent=speed;});
+$('withGlobal').addEventListener('change',()=>{idx=0;render();});
 $('hideEmpty').addEventListener('change',()=>{render();});
 $('prevBtn').addEventListener('click',()=>go(-1)); $('nextBtn').addEventListener('click',()=>go(1));
 $('pauseBtn').addEventListener('click',()=>{paused=!paused;$('pauseBtn').textContent=paused?'▶ Reprendre':'⏸ Pause';});
@@ -1014,10 +1045,10 @@ fillViews(); setInterval(tick,1000); tick(); render(); requestAnimationFrame(fra
 </script></body></html>"""
 
 
-def _page_html_surveillance(grilles: dict, title: str, subtitle: str, *, duree: int = 15, portee: str = "tout",
+def _page_html_surveillance(grilles: dict, title: str, subtitle: str, *, duree: int = 15, portee: str = "tout", periode: str = "all", vitesse: int = 30,
                             avec_globale: bool = False, masquer_vides: bool = False,
                             publications: list[dict] | None = None) -> str:
-    opts = {"dur": int(duree), "portee": portee, "withGlobal": bool(avec_globale), "hideEmpty": bool(masquer_vides)}
+    opts = {"dur": int(duree), "portee": portee, "period": periode, "speed": int(vitesse), "withGlobal": bool(avec_globale), "hideEmpty": bool(masquer_vides)}
     return (SV_HTML
             .replace("__TITLE__", htmlmod.escape(title))
             .replace("__SUBTITLE__", htmlmod.escape(subtitle))
@@ -1072,6 +1103,12 @@ def _afficher_planning_surveillance() -> None:
     with c3:
         avec_globale = st.checkbox("🌐 Inclure la grille globale dans le défilement", value=False, key="sv_globale")
         masquer_vides = st.checkbox("Masquer les jours et horaires vides", value=False, key="sv_vides")
+    c4, c5 = st.columns(2)
+    with c4:
+        choix_periode = st.selectbox("🗓 Période affichée", ["Toute la durée (début → fin)", "Par semaine", "Par jour"], key="sv_periode")
+    with c5:
+        vitesse = st.slider("🐢➜🐇 Vitesse de défilement (px/s)", 10, 150, 30, 5, key="sv_vitesse")
+    periode = {"Toute la durée (début → fin)": "all", "Par semaine": "week", "Par jour": "day"}[choix_periode]
     portee = {"Toutes (propres + communes)": "tout", "Propres uniquement": "propres", "Communes uniquement": "communes"}[choix_portee]
     if not promos_sel:
         st.info("Sélectionnez au moins une promotion.")
@@ -1083,7 +1120,7 @@ def _afficher_planning_surveillance() -> None:
     publications_sv = [p for p in _charger_publications() if _publication_en_cours(p)]
     titre = "Planning de surveillance des examens — Faculté de génie électrique - UDL-SBA"
     sous = f"{len(promos_sel)} promotion(s) · défilement automatique"
-    tv = _page_html_surveillance(grilles, titre, sous, duree=duree, portee=portee, avec_globale=avec_globale,
+    tv = _page_html_surveillance(grilles, titre, sous, duree=duree, portee=portee, periode=periode, vitesse=vitesse, avec_globale=avec_globale,
                                  masquer_vides=masquer_vides, publications=publications_sv)
     st.subheader("📺 Aperçu de l'affichage TV")
     components.html(tv, height=760, scrolling=False)
