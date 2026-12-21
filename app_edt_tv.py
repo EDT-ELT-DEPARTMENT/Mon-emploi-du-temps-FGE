@@ -1208,7 +1208,12 @@ def _page_html_surveillance(grilles: dict, title: str, subtitle: str, *, duree: 
 
 
 
+FICHIERS_SAUVEGARDE = ("config_qr.json", "donnees_surveillance_publiees.xlsx", "donnees_etudiants_publiees.xlsx",
+                       "mes_examens_hors_ligne.html", "QR_etudiants.zip", "QR_En_ligne.png", "QR_Hors_connexion.png")
 DIR_PERSIST = APP_DIR / "sauvegarde_exports"  # données publiées, QR codes, pages hors connexion (à conserver / versionner)
+# Compatibilité : fichiers déposés directement à la racine du dépôt (sans le dossier sauvegarde_exports).
+if not any((DIR_PERSIST / n).exists() for n in FICHIERS_SAUVEGARDE) and any((APP_DIR / n).exists() for n in FICHIERS_SAUVEGARDE):
+    DIR_PERSIST = APP_DIR
 try:
     DIR_PERSIST.mkdir(exist_ok=True)
 except OSError:
@@ -1865,12 +1870,12 @@ def _afficher_planning_surveillance() -> None:
                     qr_tv.append((("🌐 " if k == 0 else "📥 ") + lab, "data:image/png;base64," + base64.b64encode(png).decode("ascii")))
             _qr_config_ecrire({**cfg, "url_app": url_app.strip(), "url_hl": url_hl_perso.strip(), "afficher_tv": afficher_tv,
                                "en_ligne": liens[0][1], "hors_ligne": liens[1][1]})
-        if any(DIR_PERSIST.iterdir()):
+        if any((DIR_PERSIST / n).exists() for n in FICHIERS_SAUVEGARDE):
             import zipfile as _zf
             _zb = io.BytesIO()
             with _zf.ZipFile(_zb, "w", _zf.ZIP_DEFLATED) as _z:
                 for _p in DIR_PERSIST.iterdir():
-                    if _p.is_file():
+                    if _p.is_file() and _p.name in FICHIERS_SAUVEGARDE:
                         _z.write(_p, _p.name)
             st.download_button("📦 Sauvegarde complète (à placer dans le dossier « sauvegarde_exports » du dépôt GitHub)", data=_zb.getvalue(),
                                file_name="sauvegarde_exports.zip", mime="application/zip", key="dl_sauvegarde")
