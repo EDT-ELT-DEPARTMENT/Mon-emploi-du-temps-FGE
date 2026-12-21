@@ -1208,7 +1208,12 @@ def _page_html_surveillance(grilles: dict, title: str, subtitle: str, *, duree: 
 
 
 
-FICHIER_SV_PUBLIE = APP_DIR / "donnees_surveillance_publiees.xlsx"
+DIR_PERSIST = APP_DIR / "sauvegarde_exports"  # données publiées, QR codes, pages hors connexion (à conserver / versionner)
+try:
+    DIR_PERSIST.mkdir(exist_ok=True)
+except OSError:
+    pass
+FICHIER_SV_PUBLIE = DIR_PERSIST / "donnees_surveillance_publiees.xlsx"
 
 
 @st.cache_data(show_spinner=False)
@@ -1299,7 +1304,7 @@ def _qr_png(url: str):
     return buf.getvalue()
 
 
-FICHIER_ET_PUBLIE = APP_DIR / "donnees_etudiants_publiees.xlsx"
+FICHIER_ET_PUBLIE = DIR_PERSIST / "donnees_etudiants_publiees.xlsx"
 ET_ALIAS = {
     "matricule": "Matricule", "nmatricule": "Matricule", "numerodematricule": "Matricule",
     "nom": "Nom", "nomprenom": "Nom", "nometprenom": "Nom", "etudiant": "Nom", "prenom": "Prénom",
@@ -1503,11 +1508,15 @@ def _afficher_page_hors_ligne() -> None:
     st.markdown("<style>[data-testid='stSidebar'],[data-testid='stHeader'],footer{display:none!important}"
                 ".block-container{padding:0!important;max-width:100%!important}"
                 "iframe{height:100dvh!important;border:0}</style>", unsafe_allow_html=True)
-    if not FICHIER_SV_PUBLIE.exists():
-        st.warning("Aucun planning n'est encore publié. Contactez l'administration.")
-        return
+    sauve = DIR_PERSIST / NOM_HL
     try:
-        html = _html_hl_depuis(FICHIER_SV_PUBLIE.read_bytes(), FICHIER_ET_PUBLIE.read_bytes() if FICHIER_ET_PUBLIE.exists() else None)
+        if sauve.exists():
+            html = sauve.read_text(encoding="utf-8")
+        elif FICHIER_SV_PUBLIE.exists():
+            html = _html_hl_depuis(FICHIER_SV_PUBLIE.read_bytes(), FICHIER_ET_PUBLIE.read_bytes() if FICHIER_ET_PUBLIE.exists() else None)
+        else:
+            st.warning("Aucun planning n'est encore publié. Contactez l'administration.")
+            return
     except Exception as exc:
         st.error(f"Page indisponible : {exc}")
         return
@@ -1516,7 +1525,7 @@ def _afficher_page_hors_ligne() -> None:
 
 STATIC_DIR = APP_DIR / "static"
 NOM_HL = "mes_examens_hors_ligne.html"
-CONFIG_QR = APP_DIR / "config_qr.json"
+CONFIG_QR = DIR_PERSIST / "config_qr.json"
 
 
 def _qr_config_lire() -> dict:
@@ -1795,6 +1804,7 @@ def _afficher_planning_surveillance() -> None:
         st.warning("Aucune épreuve ne correspond à ces choix.")
         return
     _sv_publier_donnees(data_sv)
+    cfg = _qr_config_lire()
     qr_tv: list = []
     with st.expander("📱 QR codes « Mes examens » (étudiants et enseignants : en ligne / hors connexion)"):
         fic_et = st.file_uploader("🎓 Liste des étudiants (.xlsx, une feuille par promotion : Matricule, Nom, Prénom, Groupe, Local d'examen…)", type=["xlsx"], key="et_upload")
@@ -1802,50 +1812,69 @@ def _afficher_planning_surveillance() -> None:
             try:
                 n_et = len(_et_df(fic_et.getvalue()))
                 FICHIER_ET_PUBLIE.write_bytes(fic_et.getvalue())
-                st.success(f"{n_et} étudiants publiés.")
+                st.success(f"{n_et} étudiants publiés (sauvegardés).")
             except Exception as exc:
                 st.error(f"Fichier illisible : {exc}")
         elif FICHIER_ET_PUBLIE.exists():
-            st.caption("Une liste d'étudiants est déjà publiée.")
+            st.caption("Une liste d'étudiants est déjà publiée (sauvegardée).")
         if st.button("⚙️ Préparer la page hors connexion (étudiants + enseignants) et les QR personnels", key="et_prep"):
             try:
                 with st.spinner("Génération en cours…"):
                     liste_et = _et_df(FICHIER_ET_PUBLIE.read_bytes()) if FICHIER_ET_PUBLIE.exists() else None
                     html_hl, zip_qr = _et_exports_hors_ligne(liste_et, _sv_df_plat(data_sv), "Faculté de génie électrique - UDL-SBA")
-                st.session_state["et_exports"] = (html_hl, zip_qr, 0 if liste_et is None else len(liste_et))
+                    nb_et = 0 if liste_et is None else len(liste_et)
+                    (DIR_PERSIST / NOM_HL).write_text(html_hl, encoding="utf-8")
+                    (DIR_PERSIST / "QR_etudiants.zip").write_bytes(zip_qr)
+                    cfg["nb_etudiants"] = nb_et
+                    _qr_config_ecrire(cfg)
+                st.session_state["et_exports"] = (html_hl, zip_qr, nb_et)
             except Exception as exc:
                 st.error(f"Export impossible : {exc}")
         exp = st.session_state.get("et_exports")
+        if exp is None and (DIR_PERSIST / NOM_HL).exists():
+            zp = DIR_PERSIST / "QR_etudiants.zip"
+            exp = ((DIR_PERSIST / NOM_HL).read_text(encoding="utf-8"), zp.read_bytes() if zp.exists() else b"", int(cfg.get("nb_etudiants", 0)))
         if exp:
-            st.success(f"Page hors connexion prête ({exp[2]} étudiants).")
+            st.success(f"Page hors connexion prête et sauvegardée ({exp[2]} étudiants) : plus besoin de la régénérer à chaque démarrage.")
             st.download_button("📥 Page HTML hors connexion (étudiants + enseignants)", data=exp[0].encode("utf-8"), file_name="Mes_examens_hors_ligne.html", mime="text/html")
-            if exp[2]:
+            if exp[2] and exp[1]:
                 st.download_button("📥 QR codes personnels des étudiants (ZIP)", data=exp[1], file_name="QR_etudiants.zip", mime="application/zip")
-        url_app = st.text_input("Adresse publique de l'application", key="sv_url_app", placeholder="https://mon-application.streamlit.app")
+        url_app = st.text_input("Adresse publique de l'application", key="sv_url_app", value=cfg.get("url_app", ""), placeholder="https://mon-application.streamlit.app")
         url_hl_perso = st.text_input("Adresse de la page hors connexion (facultatif : sinon la page intégrée à l'application)", key="sv_url_hl",
-                                     placeholder="https://monsite.github.io/mes_examens_hors_ligne.html")
+                                     value=cfg.get("url_hl", ""), placeholder="https://monsite.github.io/mes_examens_hors_ligne.html")
+        afficher_tv = st.checkbox("Afficher ces QR codes sur l'écran TV (à chaque ouverture)", value=bool(cfg.get("afficher_tv", True)), key="sv_qr_tv")
         if url_app.strip():
             base = url_app.strip().rstrip("/")
-            liens = [("En ligne", base + "/?mode=recherche")]
-            if url_hl_perso.strip():
-                liens.append(("Hors connexion", url_hl_perso.strip()))
-            else:
-                liens.append(("Hors connexion", base + "/?mode=hors_ligne"))
+            liens = [("En ligne", base + "/?mode=recherche"),
+                     ("Hors connexion", url_hl_perso.strip() or base + "/?mode=hors_ligne")]
             cols_qr = st.columns(len(liens))
             for k, (col, (lab, lien)) in enumerate(zip(cols_qr, liens)):
                 png = _qr_png(lien)
                 if png is None:
                     st.error("Ajoutez « qrcode[pil] » à requirements.txt pour générer les QR codes.")
                     break
+                try:
+                    (DIR_PERSIST / f"QR_{lab.replace(' ', '_')}.png").write_bytes(png)
+                except OSError:
+                    pass
                 with col:
                     st.image(png, width=200, caption=f"{'🌐' if k == 0 else '📥'} {lab}")
                     st.caption(lien)
                     st.download_button(f"📥 QR {lab}", data=png, file_name=f"QR_{lab.replace(' ', '_')}.png", mime="image/png", key=f"dlqr_{k}")
-                qr_tv.append((("🌐 " if k == 0 else "📥 ") + lab, "data:image/png;base64," + base64.b64encode(png).decode("ascii")))
-            if qr_tv and not st.checkbox("Afficher ces QR codes sur l'écran TV", value=True, key="sv_qr_tv"):
-                qr_tv = []
-            _qr_config_ecrire({"en_ligne": liens[0][1], "hors_ligne": liens[1][1] if len(liens) > 1 else ""})
-        st.caption("Deux accès : le lien de la plateforme (internet requis) ou le fichier HTML à enregistrer sur le téléphone (fonctionne ensuite sans connexion). Même choix pour les étudiants (matricule) et les enseignants (nom).")
+                if afficher_tv:
+                    qr_tv.append((("🌐 " if k == 0 else "📥 ") + lab, "data:image/png;base64," + base64.b64encode(png).decode("ascii")))
+            _qr_config_ecrire({**cfg, "url_app": url_app.strip(), "url_hl": url_hl_perso.strip(), "afficher_tv": afficher_tv,
+                               "en_ligne": liens[0][1], "hors_ligne": liens[1][1]})
+        if any(DIR_PERSIST.iterdir()):
+            import zipfile as _zf
+            _zb = io.BytesIO()
+            with _zf.ZipFile(_zb, "w", _zf.ZIP_DEFLATED) as _z:
+                for _p in DIR_PERSIST.iterdir():
+                    if _p.is_file():
+                        _z.write(_p, _p.name)
+            st.download_button("📦 Sauvegarde complète (à placer dans le dossier « sauvegarde_exports » du dépôt GitHub)", data=_zb.getvalue(),
+                               file_name="sauvegarde_exports.zip", mime="application/zip", key="dl_sauvegarde")
+        st.caption("Tout est enregistré dans le dossier « sauvegarde_exports » : données publiées, QR codes, page hors connexion et réglages. Sur un hébergement dont le disque est effacé au redémarrage (Streamlit Community Cloud), ajoutez ce dossier à votre dépôt GitHub pour ne rien perdre.")
     publications_sv = [p for p in _charger_publications() if _publication_en_cours(p)]
     titre = "Planning de surveillance des examens — Faculté de génie électrique - UDL-SBA"
     sous = f"{len(promos_sel)} promotion(s) · défilement automatique"
